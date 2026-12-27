@@ -1,6 +1,10 @@
 [build]
 target = "aarch64-unknown-none-softfloat"
 
+[alias]
+# fdt 交叉编译裸机 C 代码，仓库内的 spin 用特权指令控制中断。
+unit = "test --target host-tuple --no-default-features --workspace --exclude fdt --exclude spin"
+
 # 按 target 限定：放在 [build] 下会同时作用于宿主编译（build.rs、cargo test）
 [target.aarch64-unknown-none-softfloat]
 rustflags = ["-C", "llvm-args=-global-isel=false", "-C", "code-model=large"]

@@ -43,6 +43,10 @@ Simply run `make`
 make [LLVM=1] [CARGO_ACTION=build|clippy|fix|...] [PROFILE=release|debug] [FEATURES=...] <platform>
 ```
 
+## Host unit tests
+
+Run `cargo unit` for all host tests or `cargo unit --test time` for one file. Cargo discovers new `tests/*.rs` files automatically. See [tests/time.rs](tests/time.rs) for an example that replaces the kernel clock.
+
 ## Rust FFI programming with C
 only freestanding C headers are available: <float.h>, <iso646.h>, <limits.h>, <stdarg.h>, <stdbool.h>, <stddef.h>, and <stdint.h>
 

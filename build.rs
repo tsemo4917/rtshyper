@@ -48,6 +48,11 @@ fn get_config() -> ConfigPlatform {
 }
 
 fn main() -> Result<()> {
+    if var("CARGO_CFG_TARGET_OS").as_deref() != Ok("none") {
+        println!("cargo:rerun-if-changed=build.rs");
+        return Ok(());
+    }
+
     // set the linker script
     let arch = var("CARGO_CFG_TARGET_ARCH").unwrap();
     println!("cargo:rustc-link-arg=-Tlinkers/{arch}.ld");

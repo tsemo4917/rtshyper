@@ -23,17 +23,24 @@
 
 ```sh
 cargo fmt --all -- --check
-host_target=$(rustc -vV | sed -n 's/^host: //p')
-cargo test --locked --target "$host_target" -p fp_switch -p virtq
+cargo unit
 
 TEXT_START=0x83000000 cargo check --locked --no-default-features --features tx2
 TEXT_START=0xF0080000 cargo check --locked --no-default-features --features pi4
 TEXT_START=0x40080000 cargo build --locked --release --no-default-features --features qemu
 ```
 
-`fp_switch` 覆盖 FP 所有权和异常编码，`virtq` 覆盖描述符遍历。主程序包含 AArch64 寄存器和汇编，宿主单测应选上述独立 crate。`cargo check` 只验证到类型检查阶段。需要验证实体板镜像能链接时，把相应板级的 `cargo check` 改为 `cargo build --release`。实际引导和硬件行为需要目标板验证。
+`cargo check` 只验证到类型检查阶段。需要验证实体板镜像能链接时，把相应板级的 `cargo check` 改为 `cargo build --release`。实际引导和硬件行为需要目标板验证。
 
 检查 [Makefile](../../Makefile) 展开的动作可用 `make -n qemu`、`make -n tx2` 或 `make -n pi4`。普通 Make 构建先运行 `cargo fmt`。`make tx2`、`make pi4` 和 `make upload` 会通过 `scp` 写入 `TFTP_SERVER` 指定的目标，Pi 4 还会上传 DTB。仅做本地验证时使用上面的 Cargo 命令。
+
+## 宿主机单元测试
+
+在仓库根目录运行 `cargo unit` 执行宿主机测试，包括 `fp_switch` 和 `virtq`。用 `cargo unit --test time` 单独编译并运行 [tests/time.rs](../../tests/time.rs)，用 `cargo unit -- --list` 列出全部用例。
+
+新增测试只需创建 `tests/<名称>.rs`，通过 `#[path = "../src/…"] mod …;` 引入被测源码并编写 `#[test]`，参见 [tests/ema.rs](../../tests/ema.rs)。Cargo 自动将每个文件编译为独立的测试程序。源码中的 `crate::` 指向当前测试程序，因此可以在文件内提供同名模块替换依赖。例如 `tests/time.rs` 用预设读数替换 `crate::kernel::timer::now()`，直接测试原有的 `sleep`。
+
+普通 `cargo test` 默认使用裸机目标。[cargo unit](../../.cargo/config.toml) 选择宿主机，关闭默认板级 feature，跳过依赖 `baremetal` 的主程序、交叉编译的 `fdt` 和使用特权指令的本地 `spin`。三个板级 feature 都自动启用 `baremetal`。
 
 ## QEMU 启动冒烟
 

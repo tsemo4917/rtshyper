@@ -5,6 +5,11 @@ authors = ["Ce Mo"]
 edition = "2021"
 build = "build.rs"
 
+# Host tests load individual source files without building the EL2 image.
+[[bin]]
+name = "rtshyper_rs"
+required-features = ["baremetal"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [profile.dev]
@@ -31,9 +36,11 @@ members = [
     "deps/fp_switch",
 ]
 
-[dependencies]
+[target.'cfg(target_os = "none")'.dependencies]
 shyper = { git = "https://github.com/tsemo4917/libshyper" }
 fdt = { path = "deps/libfdt-binding" }
+
+[dependencies]
 spin = { version = "0.9.8" }
 buddy_system_allocator = { version = "0.9.0", default-features = false }
 vm-fdt = { version = "0.3", default-features = false, features = ["alloc"] }
@@ -64,7 +71,9 @@ smccc = "0.1.1"
 
 [features]
 default = ["tx2"]
+baremetal = []
 tx2 = [
+    "baremetal",
     "pa-bits-39",
     "iommu",
     "vtimer",
@@ -72,8 +81,8 @@ tx2 = [
     "self-coloring",
     "memory-reservation",
 ]
-qemu = ["pa-bits-39", "pl011", "preempt"]
-pi4 = ["pa-bits-39", "gpio", "pl011", "preempt"]
+qemu = ["baremetal", "pa-bits-39", "pl011", "preempt"]
+pi4 = ["baremetal", "pa-bits-39", "gpio", "pl011", "preempt"]
 ramdisk = []
 static-config = []
 ns16550 = []
