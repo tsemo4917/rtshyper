@@ -8,6 +8,8 @@ An embedded hypervisor for mixed-critical system.
 - Virtio (blk, net and console) support.
 - Supporting strong memory isolation (LLC isolation based on coloring and memory bandwidth control).
 
+For repository onboarding and AI coding agent guidance, see [AGENTS.md](AGENTS.md).
+
 ## Supported Platform
 
 The list of supported (and work in progress) platforms is presented below:

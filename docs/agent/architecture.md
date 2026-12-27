@@ -1,0 +1,50 @@
+# RT-Shyper 架构导览
+
+从 [仓库指引](../../AGENTS.md) 返回索引。构建命令见 [构建与验证](build-and-test.md)，按问题查找源码见 [任务指引](task-guide.md)。
+
+## 从上电到 VM0
+
+1. [链接脚本](../../linkers/aarch64.ld) 将 `_start` 所在的 `.text.boot.entry` 放在 `TEXT_START`。[EL2 启动代码](../../src/arch/aarch64/start.rs) 保存引导程序传入的 DTB 指针，设置栈和页表，初始化 EL2 寄存器和异常向量。其他物理核经 `_secondary_start` 进入。
+2. [主初始化 `init`](../../src/main.rs) 在主核上启动驱动和日志，初始化堆、hypervisor VA 空间、DTB 和物理内存，并按 feature 初始化 IOMMU。各核初始化 CPU 和定时器，经 barrier 同步，再执行 feature 控制的 hypervisor self-coloring。
+3. 主核调用 [`vm_init`](../../src/vmm/init.rs) 注册板级 VM0 配置并创建 VM0，再由 [`vmm_boot_vm`](../../src/vmm/manager.rs) 唤醒其启动 vCPU。调度器选中 vCPU 后，由 `context_vm_entry` 恢复上下文并进入 guest。
+
+## 模块与边界
+
+| 目录 | 职责 |
+| --- | --- |
+| [`src/arch`](../../src/arch) | 架构接口及 AArch64 实现。包括启动、异常向量、上下文、Stage-1/Stage-2 页表、TLB、GIC/vGIC、SMMU、定时器、PMU 和 PSCI。 |
+| [`src/board`](../../src/board) 与 [`src/config`](../../src/config) | `board` 描述物理平台的 CPU、RAM、UART、GIC 和调度策略。`config` 描述 VM 的 vCPU、镜像、内存、DTB 和设备，含每个平台的 VM0 定义及动态配置。 |
+| [`src/vmm`](../../src/vmm) | 创建、启动、重启及移除 VM，设置镜像和设备，协调各核更新 guest 内存的 hypervisor 映射。 |
+| [`src/kernel`](../../src/kernel) | CPU、VM/vCPU 状态和调度、IRQ/IPI、HVC、IVC、异步任务、物理页着色及内存带宽控制。 |
+| [`src/mm`](../../src/mm) 与 [`src/util`](../../src/util) | `mm` 提供堆、页帧与虚拟页分配。`util` 提供日志、barrier、定时器队列等通用机制，以及 feature 控制的 UniLib 服务。 |
+| [`src/device`](../../src/device) 与 [`src/driver`](../../src/driver) | `device` 实现面向 guest 的设备模拟和 Virtio MMIO。`driver` 管理 hypervisor 使用的 UART 和板级 GPIO。 |
+| [`src/dtb`](../../src/dtb)、[`dts`](../../dts) 与 [`image`](../../image) | DTB 代码处理引导时的 FDT，修改 VM0 的树并为其他 VM 生成树。`dts` 收录设备树源文件，`image` 包含 guest 内核、DTB 和根文件系统相关制品。 |
+
+[`build.rs`](../../build.rs) 将 `TEXT_START` 传给链接器，按板级设置 `VM0_IMAGE_PATH` 和 `CORE_NUM`，并生成供启动日志使用的构建信息。板级配置和 `fdt` 的 C 绑定都从 Cargo 的 `OUT_DIR` 加载。
+
+## 运行路径
+
+### VM 创建与内存映射
+
+动态配置由 [`hvc_guest_handler`](../../src/kernel/hvc.rs) 进入 [`VmConfigEntry` 及配置管理](../../src/config/configure.rs)。[`vmm_init_gvm`](../../src/vmm/manager.rs) 提交 VM 对象后，[`vmm_setup_config`](../../src/vmm/init.rs) 依次设置 vCPU、内存、镜像和硬件资源。VM0 内核随 hypervisor 镜像嵌入。动态 GVM 的内核由 MVM 走镜像上传路径加载，`static-config` 另有静态 GVM 配置。
+
+Guest VA 经 guest Stage-1 翻译为 IPA，IPA 经 Stage-2 翻译为 PA。Hypervisor 使用自己的 Stage-1 页表，将 `Vm::ipa2hva` 计算的 HVA 映射到对应 PA。`ipa2hva` 与 `ipa2pa` 的实现见 [VM 对象](../../src/kernel/vm.rs)。[各核 HVA 映射](../../src/vmm/address.rs) 通过 IPI 和 barrier 协调，guest 数据复制集中在 [access.rs](../../src/kernel/access.rs)。设备直通还涉及中断与 [IOMMU/SMMU](../../src/kernel/iommu.rs) 配置。
+
+[`vmm_remove_vm`](../../src/vmm/remove.rs) 调度各核移除 vCPU，清理设备、异步任务和配置，再拆除 HVA 映射。在 VM 的页归还内存池前按 VMID 失效 Stage-2 TLB。VMID 可以重用，资源生命周期判断应同时跟踪 VM 的 `Arc` 和各核回调。
+
+### EL2 异常、调度与跨核消息
+
+[异常向量](../../src/arch/aarch64/exception.S) 将上下文交给 [Rust 异常入口](../../src/arch/aarch64/exception.rs)。同步异常进入 [`sync.rs`](../../src/arch/aarch64/sync.rs) 的 HVC、SMC 或 data abort 路径，或由异常入口处理 FP/SIMD、guest 异常注入等分支。IRQ 经 [GIC 接口](../../src/arch/aarch64/interrupt.rs) 进入 [内核中断处理](../../src/kernel/interrupt.rs)。
+
+[`VcpuArray`](../../src/kernel/vcpu_array.rs) 管理每个物理核的 vCPU 集合和切换，[调度器](../../src/kernel/sched) 选择下一 vCPU。上下文恢复会处理中断状态，切换还会安装下一 VM 的 Stage-2 页表。FP/SIMD 使用[每核惰性所有权](../../src/arch/aarch64/fpsimd.rs)。[IPI 分发](../../src/kernel/ipi.rs) 串起跨核调度、映射更新和中断注入。
+
+### Virtio 与 MVM 服务
+
+可模拟的 guest MMIO 访问经 [`data_abort_handler`](../../src/arch/aarch64/sync.rs) 到 [`EmuDev::handler`](../../src/device/emu.rs)。[Virtio MMIO](../../src/device/virtio/mmio.rs) 处理寄存器和队列通知，[队列包装](../../src/device/virtio/queue.rs) 使用 `virtq` 遍历描述符，具体设备处理程序通过 used ring 和中断完成请求。Mediated block 还经 [mediated.rs](../../src/device/virtio/mediated.rs)、[异步任务](../../src/kernel/async_task.rs) 和 HVC 与 MVM 协作。
+
+## Workspace 依赖
+
+- [`deps/virtq`](../../deps/virtq) 实现 split virtqueue 的直接和间接描述符遍历。[`deps/fp_switch`](../../deps/fp_switch) 包含惰性 FP 所有权决策与异常编码辅助函数。两个 crate 均可独立在宿主运行测试。
+- [`deps/libfdt-binding`](../../deps/libfdt-binding) 构建仓库内的 C `libfdt` 并生成绑定。[`deps/spin`](../../deps/spin) 是 `preempt` feature 使用的 irq-save `spin`，其他构建使用清单中的 crates.io `spin`。
+- [`deps/ffi_interface`](../../deps/ffi_interface) 提供 C ABI 包装宏，[`deps/raii`](../../deps/raii) 与 [`deps/raii-derive`](../../deps/raii-derive) 提供 RAII 辅助。
+- `shyper` 来自 Git 依赖 `libshyper`，版本由 [Cargo.lock](../../Cargo.lock) 锁定。它提供 VM 数量、VM 信息与 mediated block 结构等共享定义。改变共享 ABI 时需要核对 MVM 侧调用方。
