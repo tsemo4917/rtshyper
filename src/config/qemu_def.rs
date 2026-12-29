@@ -100,16 +100,7 @@ pub fn mvm_config_init() {
         name: String::from("supervisor"),
         os_type: VmType::VmTOs,
         cmdline: String::from("earlycon console=ttyAMA0 root=/dev/vda rw audit=0 default_hugepagesz=32M hugepagesz=32M hugepages=4\0"),
-        image: VmImageConfig {
-            kernel_img_name: Some(env!("VM0_IMAGE_PATH")),
-            kernel_load_ipa: 0x80080000,
-            kernel_entry_point: 0x80080000,
-            // device_tree_filename: Some("qemu1.bin"),
-            device_tree_load_ipa: 0x80000000,
-            // ramdisk_filename: Some("initrd.gz"),
-            // ramdisk_load_ipa: 0x53000000,
-            ramdisk_load_ipa: 0,
-        },
+        image: VmImageConfig::linux_vm0(&vm_region[0]),
         cpu: VmCpuConfig {
             num: 4,
             allocate_bitmap: 0b1111,

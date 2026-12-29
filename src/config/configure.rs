@@ -7,6 +7,7 @@ use core::time::Duration;
 
 use spin::Mutex;
 
+use super::arm64_image::Arm64Image;
 // use crate::board::*;
 use crate::device::{mediated_blk_free, mediated_blk_request, EmuDeviceType};
 use crate::kernel::access::{copy_between_vm, copy_segment_from_vm};
@@ -133,6 +134,36 @@ pub struct VmImageConfig {
 }
 
 impl VmImageConfig {
+    /// Resolve the entry and DTB before Vm::new initializes the vCPUs.
+    pub(super) fn linux_vm0(ram: &VmRegion) -> Self {
+        let dtb_len = crate::dtb::SYSTEM_FDT.get().expect("missing VM0 DTB").len();
+        Self {
+            kernel_img_name: Some(env!("VM0_IMAGE_PATH")),
+            ..Self::from_linux_image(crate::vmm::VM0_IMAGE, ram.as_range(), None, None, dtb_len)
+                .expect("invalid VM0 boot image or layout")
+        }
+    }
+
+    /// Compute guest IPAs from a complete Image without retaining the bytes.
+    pub fn from_linux_image(
+        bytes: &[u8],
+        ram: Range<usize>,
+        preferred_base: Option<usize>,
+        fixed_dtb: Option<usize>,
+        dtb_size: usize,
+    ) -> Result<Self, &'static str> {
+        let image = Arm64Image::parse(bytes)?;
+        let layout = image.layout(ram, preferred_base, fixed_dtb, dtb_size)?;
+        let entry = layout.kernel.start;
+        let dtb = layout.dtb.start;
+        info!(
+            "ARM64 Image: entry={entry:#x} offset={:#x} size={:#x} dtb={dtb:#x}",
+            image.text_offset,
+            layout.kernel.len()
+        );
+        Ok(Self::new(entry, dtb, 0))
+    }
+
     pub fn new(kernel_load_ipa: usize, device_tree_load_ipa: usize, ramdisk_load_ipa: usize) -> VmImageConfig {
         VmImageConfig {
             kernel_img_name: None,

@@ -42,6 +42,12 @@ TEXT_START=0x40080000 cargo build --locked --release --no-default-features --fea
 
 普通 `cargo test` 默认使用裸机目标。[cargo unit](../../.cargo/config.toml) 选择宿主机，关闭默认板级 feature，跳过依赖 `baremetal` 的主程序、交叉编译的 `fdt` 和使用特权指令的本地 `spin`。三个板级 feature 都自动启用 `baremetal`。
 
+## 更换 QEMU VM0 内核
+
+用 `make qemu VM0_IMAGE_PATH=/path/to/Image` 构建，或用 `make run VM0_IMAGE_PATH=/path/to/Image` 构建并启动。也可在上面的 Cargo 命令前设置同名环境变量。镜像须为未压缩的小端 AArch64 Linux `Image`，路径可为绝对路径或相对仓库根目录，默认使用 `image/Image_vanilla`。
+
+串口的 `ARM64 Image` 行记录入口、偏移、预留大小和 DTB 地址。DTB 放在首段 RAM 中第一个 2 MiB 对齐的基址，内核入口为基址加 `text_offset`。若间隙放不下 DTB，内核改用 DTB 之后的下一个对齐基址。QEMU 默认 DTB 地址为 `0x50000000`，自带内核入口为 `0x50080000`，零偏移镜像入口为 `0x50200000`。用 `cargo unit --test arm64_image` 验证[启动协议](https://docs.kernel.org/arch/arm64/booting.html)相关的解析和布局。
+
 ## QEMU 启动冒烟
 
 先完成上面的 QEMU release 构建。从 ELF 生成临时裸镜像，再通过串口核对 hypervisor 启动和 Linux 入口。以下命令使用 `virt`、GICv2、4 个 Cortex-A57 和 8 GiB 内存，与仓库默认的 QEMU 机器配置一致。

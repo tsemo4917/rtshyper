@@ -100,10 +100,12 @@ struct BinaryInfo<'a> {
     bin: &'a [u8],
 }
 
+pub(crate) static VM0_IMAGE: &[u8] = include_bytes!(env!("VM0_IMAGE_PATH"));
+
 static IMAGE_LIST: &[BinaryInfo] = &[
     BinaryInfo {
         name: env!("VM0_IMAGE_PATH"),
-        bin: include_bytes!(env!("VM0_IMAGE_PATH")),
+        bin: VM0_IMAGE,
     },
     #[cfg(feature = "static-config")]
     BinaryInfo {
@@ -142,23 +144,17 @@ pub(super) fn vmm_init_image(vm: &Vm) -> bool {
         if vm_id == 0 {
             // Init dtb for MVM.
             let mut dtb = crate::dtb::SYSTEM_FDT.get().unwrap().clone();
-            // enlarge the size of dtb, because vmm_setup_fdt_vm0 will enlarge it unsafely!
-            dtb.resize(dtb.len() << 1, 0);
-            let size = unsafe { setup_fdt_vm0(vm.config(), dtb.as_ptr() as *mut _) };
-            if size >= dtb.len() {
-                panic!("unsafe dtb editing!!");
-            }
-            dtb.resize(size, 0);
-            copy_segment_to_vm(vm, config.device_tree_load_ipa(), dtb.as_slice());
+            // init_vm0_dtb already reserved the space used in the boot layout.
+            let size = unsafe { setup_fdt_vm0(config, dtb.as_mut_ptr().cast()) };
+            assert!(size <= dtb.len(), "VM0 DTB exceeds its boot layout");
+            copy_segment_to_vm(vm, config.device_tree_load_ipa(), &dtb[..size]);
         } else {
             // Init dtb for GVM.
             match create_fdt(config) {
                 Ok(dtb) => {
                     copy_segment_to_vm(vm, config.device_tree_load_ipa(), dtb.as_slice());
                 }
-                _ => {
-                    panic!("vmm_setup_config: create fdt for vm{} fail", vm.id());
-                }
+                Err(err) => panic!("create DTB for VM{vm_id} failed: {err:?}"),
             }
         }
     } else {
@@ -284,7 +280,7 @@ pub fn vmm_assign_vcpu_percore(vm: &Vm) {
 pub fn vm_init() {
     if current_cpu().id == 0 {
         // Set up basic config.
-        if cfg!(feature = "unishyper") {
+        if cfg!(all(feature = "tx2", feature = "unishyper")) {
             #[cfg(feature = "tx2")]
             crate::config::unishyper_config_init();
         } else {

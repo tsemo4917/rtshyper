@@ -37,9 +37,12 @@ fn get_config() -> ConfigPlatform {
             max_core_num: 4,
         }
     } else if cfg!(feature = "qemu") {
+        println!("cargo:rerun-if-env-changed=VM0_IMAGE_PATH");
         ConfigPlatform {
             platform: "qemu",
-            vm0_image_path: PathBuf::from("image/Image_vanilla"),
+            vm0_image_path: std::env::var_os("VM0_IMAGE_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("image/Image_vanilla")),
             max_core_num: 8,
         }
     } else {
@@ -55,6 +58,7 @@ fn main() -> Result<()> {
 
     // set the linker script
     let arch = var("CARGO_CFG_TARGET_ARCH").unwrap();
+    println!("cargo:rerun-if-changed=linkers/{arch}.ld");
     println!("cargo:rustc-link-arg=-Tlinkers/{arch}.ld");
     let config = get_config();
     println!("cargo:rustc-link-arg=--defsym=TEXT_START={}", env!("TEXT_START"));
@@ -76,6 +80,7 @@ fn main() -> Result<()> {
     } else {
         config.vm0_image_path
     };
+    println!("cargo:rerun-if-changed={}", vm0_image_path.display());
     println!("cargo:rustc-env=VM0_IMAGE_PATH={}", vm0_image_path.display());
     println!("cargo:rustc-env=PLATFORM={}", config.platform.to_uppercase());
     Ok(())

@@ -1,5 +1,6 @@
 pub use self::configure::*;
 
+pub mod arm64_image;
 mod configure;
 
 cfg_if::cfg_if! {

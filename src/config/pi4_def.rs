@@ -163,13 +163,7 @@ pub fn mvm_config_init() {
         // String::from("earlycon=uart8250,mmio32,0x3100000 console=ttyS0,115200n8 root=/dev/nvme0n1p2 rw audit=0 rootwait default_hugepagesz=32M hugepagesz=32M hugepages=4\0"),
         String::from("coherent_pool=1M snd_bcm2835.enable_compat_alsa=0 snd_bcm2835.enable_hdmi=1 snd_bcm2835.enable_headphones=1 console=ttyAMA0,115200n8 root=/dev/sda1 rootfstype=ext4 rw audit=0 rootwait default_hugepagesz=32M hugepagesz=32M hugepages=4\0"),
 
-        image: VmImageConfig {
-            kernel_img_name: Some(env!("VM0_IMAGE_PATH")),
-            kernel_load_ipa: 0x280000,
-            kernel_entry_point: 0x280000,
-            device_tree_load_ipa: 0x10000000,
-            ramdisk_load_ipa: 0,
-        },
+        image: VmImageConfig::linux_vm0(&vm_region[0]),
         memory: VmMemoryConfig {
             region: vm_region,
             colors: HYPERVISOR_COLORS.get().unwrap().clone(),
