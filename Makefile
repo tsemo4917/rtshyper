@@ -1,7 +1,3 @@
-# DISK is the path to the ROOTFS for VM0 when `make run` on QEMU
-# DISK can be set on the command line
-DISK :=
-
 # Compile
 ARCH ?= aarch64
 PROFILE ?= release
@@ -37,7 +33,8 @@ OBJDUMP		= $(CROSS_COMPILE)objdump
 OBJCOPY		= $(CROSS_COMPILE)objcopy
 GDB			= ${CROSS_COMPILE}gdb
 endif
-QEMU = qemu-system-$(ARCH)
+QEMU = $(or $(wildcard /usr/bin/qemu-system-$(ARCH)),qemu-system-$(ARCH))
+QEMU_MEM_PATH ?= /tmp
 
 IMAGE=rtshyper_rs
 
@@ -58,7 +55,7 @@ else ifneq (${PROFILE}, debug)
 $(error bad PROFILE: ${PROFILE})
 endif
 
-.PHONY: build cargo clippy upload qemu tx2 pi4 run debug clean gdb
+.PHONY: build cargo clippy upload qemu qemu-test-linux test-qemu tx2 pi4 run debug clean gdb
 
 cargo:
 	cargo fmt
@@ -80,6 +77,19 @@ upload: build
 qemu:
 	$(MAKE) build BOARD=qemu TEXT_START=0x40080000
 
+VM0_IMAGES := build/qemu/Image build/qemu/root.img build/qemu/test.img
+qemu-test-linux: $(VM0_IMAGES)
+
+$(VM0_IMAGES) &: $(wildcard tests/qemu/*)
+	tests/qemu/build.sh
+
+test-qemu: qemu-test-linux
+	$(MAKE) run VM0_IMAGE_PATH=build/qemu/Image DISK=build/qemu/test.img,format=raw,snapshot=on \
+	    QEMU_NETDEV=user,id=n0,restrict=on QEMU="timeout 45s $(QEMU)" \
+	    QEMU_SERIAL_OPTIONS="-chardev stdio,id=uart,logfile=build/qemu/serial.log -serial chardev:uart"
+	@grep -qF 'VM0 BusyBox test passed' build/qemu/serial.log
+	@grep -qF 'Hypervisor shutdown' build/qemu/serial.log
+
 tx2:
 	$(MAKE) upload BOARD=tx2 TEXT_START=0x83000000
 
@@ -88,7 +98,8 @@ pi4:
 	scp ./image/pi4_fin.dtb ${TFTP_SERVER}/pi4_dtb
 
 ifeq ($(ARCH),aarch64)
-QEMU_OPTIONS = -machine virt,virtualization=on,gic-version=2 -m 8g -cpu cortex-a57 -smp 4
+QEMU_OPTIONS = -object memory-backend-file,id=ram,size=8G,mem-path=$(QEMU_MEM_PATH),share=on \
+    -machine virt,virtualization=on,gic-version=2,memory-backend=ram -m 8g -cpu cortex-a57 -smp 4
 else
 $(error bad arch: $(ARCH))
 endif
@@ -99,18 +110,29 @@ QEMU_SERIAL_OPTIONS = -serial mon:stdio #\
 	-serial telnet:localhost:12345,server
 QEMU_OPTIONS += $(QEMU_SERIAL_OPTIONS)
 
-QEMU_NETWORK_OPTIONS = -netdev user,id=n0,hostfwd=tcp::5555-:22 -device virtio-net-device,bus=virtio-mmio-bus.24,netdev=n0
+QEMU_NETDEV = user,id=n0,hostfwd=tcp::5555-:22
+# Only the default run uses the interactive BusyBox image.
+ifneq ($(filter run debug,$(MAKECMDGOALS)),)
+ifeq ($(strip $(VM0_IMAGE_PATH)$(DISK)),)
+qemu: qemu-test-linux
+export VM0_IMAGE_PATH := build/qemu/Image
+DISK := build/qemu/root.img,format=raw,snapshot=on
+QEMU_NETDEV := user,id=n0,restrict=on
+endif
+endif
+
+QEMU_NETWORK_OPTIONS = -netdev $(QEMU_NETDEV) -device virtio-net-device,bus=virtio-mmio-bus.24,netdev=n0
 QEMU_OPTIONS += $(QEMU_NETWORK_OPTIONS)
 
 ifneq ($(DISK),)
 QEMU_DISK_OPTIONS = -drive file=${DISK},if=none,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.25
 QEMU_OPTIONS += $(QEMU_DISK_OPTIONS)
-else
+else ifneq ($(filter run debug,$(MAKECMDGOALS)),)
 $(warning DISK is not offered)
 endif
 
 run: qemu
-	${QEMU} ${QEMU_OPTIONS}
+	TMPDIR="$(QEMU_MEM_PATH)" ${QEMU} ${QEMU_OPTIONS}
 
 debug: QEMU_OPTIONS += -s -S
 debug: run

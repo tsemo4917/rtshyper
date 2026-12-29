@@ -16,8 +16,8 @@ The list of supported (and work in progress) platforms is presented below:
 
 **aarch64**
 - [x] NVIDIA Jetson TX2
+- [x] QEMU
 - [ ] (work-in-progress) Raspberry Pi 4 Model B
-- [ ] (work-in-progress) QEMU
 
 ## Build Dependencies
 

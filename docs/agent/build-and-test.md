@@ -14,7 +14,7 @@
 | 平台 | Cargo feature | `TEXT_START` | 默认嵌入的 VM0 内核 |
 | --- | --- | --- | --- |
 | NVIDIA Jetson TX2 | `tx2`，默认 | `0x83000000` | `image/L4T` |
-| QEMU `virt` | `qemu` | `0x40080000` | `image/Image_vanilla` |
+| QEMU `virt` | `qemu` | `0x40080000` | `make run` 使用 `build/qemu/Image`，`make qemu` 和 Cargo 使用 `image/Image_vanilla` |
 | Raspberry Pi 4 | `pi4` | `0xF0080000` | `image/Image_pi4_5.4.83_tlb` |
 
 命令统一使用 `--no-default-features --features <板级>`，需要时在同一个参数中用逗号追加任务相关的 feature。平台 feature 互斥，`gpio` 仅用于 Pi 4，`dynamic-budget` 依赖 `memory-reservation`，当前 `pa-bits-48` 会报编译错误。约束见 [Cargo.toml](../../Cargo.toml) 和 [src/feature.rs](../../src/feature.rs)。
@@ -44,9 +44,25 @@ TEXT_START=0x40080000 cargo build --locked --release --no-default-features --fea
 
 ## 更换 QEMU VM0 内核
 
-用 `make qemu VM0_IMAGE_PATH=/path/to/Image` 构建，或用 `make run VM0_IMAGE_PATH=/path/to/Image` 构建并启动。也可在上面的 Cargo 命令前设置同名环境变量。镜像须为未压缩的小端 AArch64 Linux `Image`，路径可为绝对路径或相对仓库根目录，默认使用 `image/Image_vanilla`。
+用 `make qemu VM0_IMAGE_PATH=/path/to/Image` 构建，或用 `make run VM0_IMAGE_PATH=/path/to/Image DISK=/path/to/root.img,format=raw` 启动指定镜像。也可在 Cargo 命令前设置同名环境变量。内核须为未压缩的小端 AArch64 Linux `Image`，路径可为绝对路径或相对仓库根目录。仅传 `DISK` 时沿用 `image/Image_vanilla`，仅传 `VM0_IMAGE_PATH` 时不挂磁盘。
 
 串口的 `ARM64 Image` 行记录入口、偏移、预留大小和 DTB 地址。DTB 放在首段 RAM 中第一个 2 MiB 对齐的基址，内核入口为基址加 `text_offset`。若间隙放不下 DTB，内核改用 DTB 之后的下一个对齐基址。QEMU 默认 DTB 地址为 `0x50000000`，自带内核入口为 `0x50080000`，零偏移镜像入口为 `0x50200000`。用 `cargo unit --test arm64_image` 验证[启动协议](https://docs.kernel.org/arch/arm64/booting.html)相关的解析和布局。
+
+## QEMU Linux + BusyBox 测试
+
+在仓库根目录使用 GNU Make 4.3 或更高版本。镜像缺失或 [配置](../../tests/qemu/) 更新时自动在本机交叉编译。
+
+| 命令 | 用途 |
+| --- | --- |
+| `make run` | 使用 `root.img` 进入串口 [BusyBox shell](../../tests/qemu/shell)，提示符为 `vm0#`，输入 `exit` 关机 |
+| `make test-qemu` | 使用 `test.img` 执行[自动测试](../../tests/qemu/init)，检查串口结果并关机 |
+| `make qemu-test-linux` | 仅构建 `build/qemu/` 下的 Linux `Image` 和两张 ext4 根盘 |
+
+除 EL2 工具链外，Ubuntu 需要 `gcc-aarch64-linux-gnu libc6-dev-arm64-cross build-essential bc bison flex libssl-dev libelf-dev e2fsprogs curl xz-utils bzip2 patch`。构建脚本[校验源码和补丁](../../tests/qemu/SHA256SUMS)，缓存在 `build/qemu/downloads/`。Linux 6.18.71 使用 ARM64 自带的 `virtconfig`，BusyBox 1.37.0 以 `defconfig` 为基础，启用静态链接并关闭引用 x86 指令的 `SHA1_HWACCEL`。可用 `JOBS=8` 限制并行度，或设置 `KERNEL_MIRROR` 指定包含 `v6.x/` 的内核镜像站目录。
+
+QEMU 优先使用 `/usr/bin/qemu-system-aarch64`，可用 `QEMU=/path/to/qemu-system-aarch64` 覆盖。8 GiB 内存由文件支持，默认目录为 `/tmp`，可用 `QEMU_MEM_PATH=/path/to/dir` 指定其他可写目录。两张根盘均以快照方式运行，关机后写入丢弃。
+
+自动测试检查四个 CPU、ext4 根挂载、清页缓存后的 SHA256 和网关连通性。`build/qemu/serial.log` 需包含 `VM0 BusyBox test passed` 和 `Hypervisor shutdown`，超时 45 秒或缺少标记均判失败。
 
 ## QEMU 启动冒烟
 
@@ -76,7 +92,7 @@ TEXT_START=0x40080000 cargo build --locked --release --no-default-features --fea
 )
 ```
 
-两条标记分别确认 EL2 初始化结束和 VM0 进入 Linux。超时退出码 `124` 需要结合日志判断。无磁盘用例会在 Linux 尝试挂载 `/dev/vda` 时报告根文件系统不可用，覆盖范围到 guest 内核启动为止。验证 VM0 用户空间时，准备可用的根文件系统镜像，再按 Makefile 的 `DISK` 配置运行。`make run` 默认还会将宿主 TCP 端口 `5555` 转发到 guest 的 `22` 端口。
+两条标记分别确认 EL2 初始化结束和 VM0 进入 Linux。超时退出码 `124` 需要结合日志判断。无磁盘用例会在 Linux 尝试挂载 `/dev/vda` 时报告根文件系统不可用，覆盖范围到 guest 内核启动为止。使用自备磁盘时，`make run DISK=vm0.img` 保留宿主 TCP 端口 `5555` 到 guest `22` 的转发。默认的 BusyBox 环境不转发端口。
 
 ### GDB 启动调试
 

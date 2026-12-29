@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+bb=/bin/busybox
+trap 'echo "VM0 test FAILED"; $bb poweroff -f' EXIT
+
+# devtmpfs is already mounted by the kernel before it runs /sbin/init.
+$bb mount -t proc proc /proc
+$bb mount -t sysfs sysfs /sys
+echo "VM0 BusyBox init on Linux $($bb uname -r)"
+test "$($bb cat /sys/devices/system/cpu/online)" = 0-3
+
+# Match the root mount by device number, even when Linux calls it /dev/root.
+dev=$($bb cat /sys/class/block/vda/dev)
+$bb grep " $dev / / rw,.* - ext4 " /proc/self/mountinfo
+$bb dd if=/dev/urandom of=/data bs=4096 count=256
+expected=$($bb sha256sum /data)
+$bb sync
+echo 3 > /proc/sys/vm/drop_caches
+test "$expected" = "$($bb sha256sum /data)"
+echo "VM0 /dev/vda SHA256 verified: $expected"
+
+# VM0 also has an RT-Shyper NIC. Select QEMU's virtio-mmio-bus.24.
+nic=
+for net in /sys/class/net/*; do
+    case "$($bb readlink -f "$net/device")" in
+        */a003000.virtio_mmio/*) nic=${net##*/} ;;
+    esac
+done
+test -n "$nic"
+echo "VM0 QEMU NIC: $nic"
+$bb ifconfig "$nic" 10.0.2.15 netmask 255.255.255.0 up
+$bb ping -c 2 -W 2 10.0.2.2
+echo "VM0 BusyBox test passed"
+trap - EXIT
+$bb poweroff -f
