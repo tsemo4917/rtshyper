@@ -17,6 +17,7 @@ mod bwres;
 mod cpu;
 #[allow(dead_code)]
 mod hvc;
+mod hvc_generic;
 mod interrupt;
 mod iommu;
 #[allow(dead_code)]

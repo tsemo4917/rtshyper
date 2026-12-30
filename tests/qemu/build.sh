@@ -2,7 +2,9 @@
 # Build the VM0 test system independently of the bare-metal EL2 toolchain.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-out=$(cd "$here/../.." && pwd)/build/qemu
+repo=$(cd "$here/../.." && pwd)
+out="$repo/build/qemu"
+bridge="$repo/drivers/linux/shyper_bridge"
 kernel=linux-6.18.71
 busybox=busybox-1.37.0
 fix=0001-hexdump-fix-regression-with-n4-e-u.patch
@@ -51,7 +53,19 @@ fi
 cd "$out/$kernel"
 echo "Building $kernel with $jobs jobs"
 make -s virtconfig
-make -s -j"$jobs" Image
+scripts/config -e MODULES -e MODULE_UNLOAD -e UIO -e UIO_PDRV_GENIRQ
+make -s olddefconfig
+for option in MODULES MODULE_UNLOAD ARM64_4K_PAGES HUGETLBFS UIO UIO_PDRV_GENIRQ; do
+    grep -qx "CONFIG_$option=y" .config || { echo "Missing CONFIG_$option=y" >&2; exit 1; }
+done
+make -s -j"$jobs" Image modules_prepare
+# The external bridge only needs built-in symbols. Refresh Kbuild's input
+# from this Image rather than building all of virtconfig's optional modules.
+test -s vmlinux.symvers
+cmp -s vmlinux.symvers Module.symvers || cp vmlinux.symvers Module.symvers
+make -s -C "$bridge" KDIR="$out/$kernel" MO="$out/shyper_bridge"
+
+make -s -C "$repo/tools/shyper-test" SHYPER_INCLUDE="$bridge" OUT_DIR="$work"
 
 cd "$out/$busybox"
 echo "Building static $busybox"
@@ -69,6 +83,9 @@ make_disk() {
     mkfs.ext4 -q -d "$root" "$work/$2"
 }
 
+mkdir -p "$root/lib/modules"
+install -m 644 "$out/shyper_bridge/shyper_bridge.ko" "$root/lib/modules/"
+install -m 755 "$work/shyper-test" "$root/bin/"
 make_disk shell root.img
 make_disk init test.img
 cp "$out/$kernel/arch/arm64/boot/Image" "$work/Image"

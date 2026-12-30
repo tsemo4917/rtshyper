@@ -1,5 +1,3 @@
-use alloc::ffi::CString;
-
 use crate::arch::interrupt_arch_deactive_irq;
 use crate::arch::power_arch_vm_shutdown_secondary_cores;
 use crate::config::vm_cfg_entry;
@@ -235,44 +233,42 @@ pub fn get_vm_id(id_ipa: usize) -> bool {
 }
 
 #[repr(C)]
-struct VMInfoList {
-    pub vm_num: usize,
-    pub info_list: [VMInfo; VM_NUM_MAX],
+pub(crate) struct VMInfoList {
+    vm_num: usize,
+    info_list: [VMInfo; VM_NUM_MAX],
 }
 
-/* List VM info in hypervisor.
- *
- * @param[in] vm_info_ipa : vm info list ipa.
- */
+const_assert_eq!(core::mem::size_of::<VMInfo>(), 44);
+const_assert_eq!(core::mem::size_of::<VMInfoList>(), 360);
+
 pub fn vmm_list_vm(vm_info_ipa: usize) -> Result<usize, ()> {
-    let vm_info_pa = active_vm().unwrap().ipa2hva(vm_info_ipa);
-    if vm_info_pa == 0 {
+    let hva = active_vm().unwrap().ipa2hva(vm_info_ipa);
+    if hva == 0 {
         error!("illegal vm_info_ipa {:x}", vm_info_ipa);
         return Err(());
     }
 
-    let vm_info = unsafe { &mut *(vm_info_pa as *mut VMInfoList) };
-
-    let mut idx = 0;
+    let mut list = VMInfoList {
+        vm_num: 0,
+        info_list: [VMInfo {
+            id: 0,
+            vm_name: [0; shyper::NAME_MAX_LEN],
+            vm_type: 0,
+            vm_state: 0,
+        }; VM_NUM_MAX],
+    };
     vm_list_walker(|vm| {
-        let vm_cfg = vm.config();
-        // Get VM type.
-        let vm_type = vm.vm_type();
-        // Get VM State.
-        let vm_state = vm_if_get_state(vm.id());
-
-        vm_info.info_list[idx].id = vm.id() as u32;
-        vm_info.info_list[idx].vm_type = vm_type as u32;
-        vm_info.info_list[idx].vm_state = vm_state as u32;
-
-        // From Rust to C: CString represents an owned, C-friendly string
-        let vm_name_cstring = CString::new(vm_cfg.name.clone()).unwrap();
-        let vm_name_with_null = vm_name_cstring.to_bytes_with_nul();
-        // ensure that the slice length is equal
-        vm_info.info_list[idx].vm_name[..vm_name_with_null.len()].copy_from_slice(vm_name_with_null);
-        idx += 1;
+        let info = &mut list.info_list[list.vm_num];
+        info.id = vm.id() as u32;
+        info.vm_type = vm.vm_type() as u32;
+        info.vm_state = vm_if_get_state(vm.id()) as u32;
+        let name = vm.config().name.as_bytes();
+        let len = name.len().min(info.vm_name.len() - 1);
+        info.vm_name[..len].copy_from_slice(&name[..len]);
+        list.vm_num += 1;
     });
-    vm_info.vm_num = idx;
+    // Publish the snapshot after releasing VM_LIST, without borrowing guest RAM.
+    unsafe { (hva as *mut VMInfoList).write_volatile(list) };
     Ok(0)
 }
 

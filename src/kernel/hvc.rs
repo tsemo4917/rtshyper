@@ -22,6 +22,7 @@ pub const HVC_VMM: usize = 1;
 pub const HVC_IVC: usize = 2;
 pub const HVC_MEDIATED: usize = 3;
 pub const HVC_CONFIG: usize = 0x11;
+pub const HVC_GENERIC: usize = 0x20;
 #[cfg(feature = "unilib")]
 pub const HVC_UNILIB: usize = 0x12;
 
@@ -170,6 +171,11 @@ pub fn hvc_guest_handler(
         HVC_IVC => hvc_ivc_handler(event, x0, x1),
         HVC_MEDIATED => hvc_mediated_handler(event, x0, x1),
         HVC_CONFIG => hvc_config_handler(event, x0, x1, x2, x3, x4, x5, x6),
+        HVC_GENERIC if event == 0 => {
+            // Preserve transport errno in x0. Legacy Err(()) maps to -1 in sync.rs.
+            let status = super::hvc_generic::handle(x0, x1, x2);
+            Ok(status.err().unwrap_or(0) as usize)
+        }
         #[cfg(feature = "unilib")]
         HVC_UNILIB => hvc_unilib_handler(event, x0, x1, x2),
         _ => {

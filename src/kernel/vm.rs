@@ -6,12 +6,15 @@ use spin::{Mutex, Once};
 
 use crate::arch::PageTable;
 use crate::arch::Vgic;
-use crate::arch::{emu_intc_init, Arch, TlbInvalidate, HYP_VA_SIZE, VM_IPA_SIZE};
+use crate::arch::{emu_intc_init, HYP_VA_SIZE, VM_IPA_SIZE};
+#[cfg(feature = "balloon")]
+use crate::arch::{Arch, TlbInvalidate};
 use crate::config::VmConfigEntry;
 use crate::device::{emu_virtio_mmio_init, EmuDev};
 use crate::kernel::{mem_color_region_free, shyper_init};
 use crate::util::*;
 
+use super::hvc_generic::page::{page_fits_in, Header, EINVAL};
 use super::vcpu::Vcpu;
 use super::{mem_page_alloc, ColorMemRegion};
 
@@ -359,6 +362,33 @@ impl Vm {
     pub fn ipa2pa(&self, ipa: usize) -> Option<usize> {
         let vm_inner = self.inner_mut.lock();
         vm_inner.pt.ipa2pa(ipa)
+    }
+
+    /// Keep stage-2 stable until the last access, including on balloon builds.
+    /// The callback must not reacquire this VM's inner_mut or retain guest pointers.
+    pub(super) fn with_control_header(
+        &self,
+        ipa: usize,
+        f: impl FnOnce(&Header) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        const_assert_eq!(super::hvc_generic::page::PAGE_SIZE, crate::arch::PAGE_SIZE);
+        if !self
+            .config()
+            .memory_region()
+            .iter()
+            .any(|region| page_fits_in(ipa, region.ipa_start, region.length))
+        {
+            return Err(EINVAL);
+        }
+        let inner = self.inner_mut.lock();
+        let pa = inner.pt.ipa2pa(ipa).ok_or(EINVAL)?;
+        let hva = self.ipa2hva(ipa);
+        if hva == 0 || super::current_cpu().pt().ipa2pa(hva) != Some(pa) {
+            return Err(EINVAL);
+        }
+        // A full page of VM0 RAM is mapped at this aligned HVA on this CPU.
+        // Borrow only the atomic header, leaving the payload to the legacy handler.
+        f(unsafe { &*(hva as *const Header) })
     }
 
     pub fn cpu_num(&self) -> usize {

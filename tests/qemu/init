@@ -30,6 +30,63 @@ test -n "$nic"
 echo "VM0 QEMU NIC: $nic"
 $bb ifconfig "$nic" 10.0.2.15 netmask 255.255.255.0 up
 $bb ping -c 2 -W 2 10.0.2.2
+
+unload_bridge() {
+    $bb rmmod shyper_bridge
+    # BusyBox modprobe-small may return success even when delete_module failed.
+    test ! -e /sys/module/shyper_bridge
+    test ! -e /dev/shyper
+}
+
+$bb insmod /lib/modules/shyper_bridge.ko
+/bin/shyper-test test
+unload_bridge
+$bb insmod /lib/modules/shyper_bridge.ko
+test -c /dev/shyper
+echo "VM0 bridge reload passed"
+
+check_count() {
+    read -r actual < "$1"
+    test "$actual" = "$2"
+}
+
+reserve_hugepages() {
+    pool=/sys/kernel/mm/hugepages/hugepages-${1}kB
+    dir=/tmp/huge-$1
+    bytes=$(($1 * 1024 * $2))
+    check_count "$pool/nr_hugepages" 0
+    echo "$2" > "$pool/nr_hugepages"
+    # A successful write can still allocate fewer pages than requested.
+    check_count "$pool/nr_hugepages" "$2"
+    $bb mkdir "$dir"
+    $bb mount -t hugetlbfs -o "pagesize=${1}K" none "$dir"
+    $bb fallocate -l "$bytes" "$dir/pages"
+    check_count "$pool/free_hugepages" 0
+    $bb cmp -n "$bytes" "$dir/pages" /dev/zero
+}
+
+reserve_hugepages 32768 4
+reserve_hugepages 2048 1
+/bin/shyper-test list
+for kb in 2048 32768; do
+    pool=/sys/kernel/mm/hugepages/hugepages-${kb}kB
+    $bb umount "/tmp/huge-$kb"
+    echo 0 > "$pool/nr_hugepages"
+    check_count "$pool/nr_hugepages" 0
+done
+echo "VM0 HugeTLB 2M and 32M passed"
+unload_bridge
+
+# Only the IRQ test needs the built-in UIO driver to own vm_service.
+device=/sys/bus/platform/devices/vm_service
+driver=/sys/bus/platform/drivers/uio_pdrv_genirq
+test ! -e "$device/driver"
+echo uio_pdrv_genirq > "$device/driver_override"
+echo vm_service > "$driver/bind"
+/bin/shyper-test uio
+echo vm_service > "$driver/unbind"
+echo > "$device/driver_override"
+test ! -e "$device/driver"
 echo "VM0 BusyBox test passed"
 trap - EXIT
 $bb poweroff -f

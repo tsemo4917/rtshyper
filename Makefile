@@ -78,17 +78,27 @@ qemu:
 	$(MAKE) build BOARD=qemu TEXT_START=0x40080000
 
 VM0_IMAGES := build/qemu/Image build/qemu/root.img build/qemu/test.img
+VM0_SOURCES := $(wildcard tests/qemu/*) \
+    $(addprefix drivers/linux/shyper_bridge/,Makefile shyper.h shyper_bridge.c) \
+    tools/shyper-test/Makefile tools/shyper-test/shyper-test.c
 qemu-test-linux: $(VM0_IMAGES)
 
-$(VM0_IMAGES) &: $(wildcard tests/qemu/*)
+$(VM0_IMAGES) &: $(VM0_SOURCES)
 	tests/qemu/build.sh
 
 test-qemu: qemu-test-linux
 	$(MAKE) run VM0_IMAGE_PATH=build/qemu/Image DISK=build/qemu/test.img,format=raw,snapshot=on \
 	    QEMU_NETDEV=user,id=n0,restrict=on QEMU="timeout 45s $(QEMU)" \
 	    QEMU_SERIAL_OPTIONS="-chardev stdio,id=uart,logfile=build/qemu/serial.log -serial chardev:uart"
-	@grep -qF 'VM0 BusyBox test passed' build/qemu/serial.log
-	@grep -qF 'Hypervisor shutdown' build/qemu/serial.log
+	@! grep -Ei 'VM0 test FAILED|Kernel panic|panicked at|Oops:' build/qemu/serial.log
+	@# Both the normal and HugeTLB-exhausted queries must list QEMU's VM0.
+	@test "$$(grep -Ec '^0[[:space:]]+supervisor[[:space:]]' build/qemu/serial.log)" -ge 2 || \
+	    { echo 'Expected supervisor in both VM lists'; exit 1; }
+	@for marker in 'VM0 GET_VMID and LIST_VM passed' 'VM0 HVC frame validation passed' \
+	    'VM0 bridge error handling passed' 'VM0 bridge reload passed' 'VM0 HugeTLB 2M and 32M passed' \
+	    'VM0 UIO IRQ control passed' 'VM0 BusyBox test passed' 'Hypervisor shutdown'; do \
+	    grep -qF "$$marker" build/qemu/serial.log || { echo "Missing $$marker"; exit 1; }; \
+	done
 
 tx2:
 	$(MAKE) upload BOARD=tx2 TEXT_START=0x83000000

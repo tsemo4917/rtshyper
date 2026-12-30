@@ -18,6 +18,13 @@
 - **跨核同步。** 先确认等待路径的锁、IRQ 屏蔽状态和 barrier 参与核。`ipi_process_pending` 供无锁 EL2 等待路径处理队首的 `MapIPA`，需保持 FIFO 顺序。UniLib 对 MVM 的往返等待期间要释放 `UNILIB_FS_LIST`，使 MVM 能完成相关请求。
 - **Guest 数据与异常。** 创建切片或访问 guest 内存前，核对地址归属、范围、对齐及映射生命周期。EL2 同步异常需沿现有分支检查 guest 异常注入、重试及成功模拟后的 PC 更新。HVC、FFI、DTB 和设备寄存器的布局应与两端使用方一致。
 
+## VM0 开发约定
+
+- **模块和工具独立构建。** [`drivers/linux/shyper_bridge/`](../../drivers/linux/shyper_bridge/) 用同一个 Makefile 定义 Kbuild 规则和 [`KDIR` 构建入口](build-and-test.md#单独编译-shyper_bridge)。[`tools/shyper-test/`](../../tools/shyper-test/) 用自己的 Makefile [静态编译 C 工具](build-and-test.md#单独编译-shyper-test)。两者共用 `shyper.h`，均不依赖 QEMU 或 `CONFIG_RUST`。[`tests/qemu/`](../../tests/qemu/) 负责镜像和回归，新增构建输入时同步检查根 Makefile 的 `VM0_SOURCES`。
+- **通用 HVC 只做同步调用。** 由模块分配、注册和释放 4 KiB 控制页。扩展查询时，在 [`submit`](../../src/kernel/hvc_generic.rs) 中按调用签名校验页内偏移、对齐和完整长度，再把 `fid`、`event` 和 `x0..x6` 交给 [`hvc_guest_handler`](../../src/kernel/hvc.rs)。复用已有 EL2 处理函数，避免在桥接模块重复实现业务。复用 EL2 代码本身不要求维护旧客户端或额外的兼容测试盘。
+- **中断与大页按需配置。** QEMU VM0 将 UIO 编入内核，需要中断时才用 sysfs 绑定 `vm_service`，用完解绑并清除 `driver_override`。普通查询应在 UIO 未绑定、未预留大页时通过。大页数量由 [`init`](../../tests/qemu/init) 按页大小设置，写后回读，测试结束后释放。其他板级按各自启动需求核对。
+- **分开验证。** 用 `cargo unit --locked --test hvc_page` 检查共享页边界，用 `make test-qemu` 核对 `LIST_VM`、模块重载和 IRQ 控制。VM0 名称等板级断言留在 QEMU 回归中。验证真实中断唤醒还需独立中断源和 [`shyper-test uio --wait`](build-and-test.md#qemu-linux--busybox-测试)。
+
 ## 示例任务
 
 ### QEMU 下 VM0 启动失败

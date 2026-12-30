@@ -18,6 +18,8 @@
 | [`src/kernel`](../../src/kernel) | CPU、VM/vCPU 状态和调度、IRQ/IPI、HVC、IVC、异步任务、物理页着色及内存带宽控制。 |
 | [`src/mm`](../../src/mm) 与 [`src/util`](../../src/util) | `mm` 提供堆、页帧与虚拟页分配。`util` 提供日志、barrier、定时器队列等通用机制，以及 feature 控制的 UniLib 服务。 |
 | [`src/device`](../../src/device) 与 [`src/driver`](../../src/driver) | `device` 实现面向 guest 的设备模拟和 Virtio MMIO。`driver` 管理 hypervisor 使用的 UART 和板级 GPIO。 |
+| [`drivers/linux/shyper_bridge`](../../drivers/linux/shyper_bridge/) | VM0 的 Linux 树外内核模块及用户态共用的 ioctl 头文件。 |
+| [`tools/shyper-test`](../../tools/shyper-test/) | 独立编译的 Linux 用户态 C 工具，测试通用 HVC 和 UIO。 |
 | [`src/dtb`](../../src/dtb)、[`dts`](../../dts) 与 [`image`](../../image) | DTB 代码处理引导时的 FDT，修改 VM0 的树并为其他 VM 生成树。`dts` 收录设备树源文件，`image` 包含 guest 内核、DTB 和根文件系统相关制品。 |
 
 [`build.rs`](../../build.rs) 将 `TEXT_START` 传给链接器，按板级设置 `VM0_IMAGE_PATH` 和 `CORE_NUM`，并生成供启动日志使用的构建信息。板级配置和 `fdt` 的 C 绑定都从 Cargo 的 `OUT_DIR` 加载。
@@ -40,6 +42,31 @@ Guest VA 经 guest Stage-1 翻译为 IPA，IPA 经 Stage-2 翻译为 PA。Hyperv
 
 [`VcpuArray`](../../src/kernel/vcpu_array.rs) 管理每个物理核的 vCPU 集合和切换，[调度器](../../src/kernel/sched) 选择下一 vCPU。上下文恢复会处理中断状态，切换还会安装下一 VM 的 Stage-2 页表。FP/SIMD 使用[每核惰性所有权](../../src/arch/aarch64/fpsimd.rs)。[IPI 分发](../../src/kernel/ipi.rs) 串起跨核调度、映射更新和中断注入。
 
+### VM0 通用 HVC
+
+在 QEMU 的 VM0 里运行 [`shyper-test list`](../../tools/shyper-test/shyper-test.c) 会打开 `/dev/shyper`。[Linux C 模块](../../drivers/linux/shyper_bridge/shyper_bridge.c) 独占分配一个清零的 4 KiB RAM 页，注册其 VM0 IPA 并允许用户态 `MAP_SHARED` 映射。最后一个文件和映射引用释放后，模块向 EL2 注销，确认成功才回收页面。注销失败时保留页面并阻止模块卸载。
+
+同一控制页一次只允许一个在途请求。若线程或子进程共享文件描述符和映射，调用方须将填写请求、提交 ioctl 和读完响应作为整体串行化。驱动锁只保护 HVC 调用。Linux 不向 `close()` 传递 `release` 的返回值，排查注销失败时应查看内核日志。
+
+[`HVC_GENERIC`](../../src/kernel/hvc_generic.rs) 使用 `hvc #0` 和 `x7 = 0x2000`。操作码由驱动填写，`x0` 返回 0 或负 Linux errno。
+
+| `x0` 操作 | `x1` | `x2` | 触发时机 |
+| --- | --- | --- | --- |
+| 1 注册 | 控制页 IPA | 版本 2 | `open` |
+| 2 注销 | 控制页 IPA | 0 | `release` |
+| 3 提交 | 非零请求序列号 | 0 | [`SHYPER_SUBMIT`](../../drivers/linux/shyper_bridge/shyper.h) |
+
+通用 HVC 只做同步调用，EL2 用一把锁保护已注册的 IPA。用户态将 `fid`、`event`、七个 64 位参数 `x0..x6` 写入 [v2 页头](../../src/kernel/hvc_generic/page.rs)，发布请求序列号后调用 ioctl。EL2 读取一次请求，校验参数后调用原有 [`hvc_guest_handler`](../../src/kernel/hvc.rs)。ioctl 返回值表示驱动操作是否成功，`status` 表示通用入口的校验结果。校验通过后，页头 `result` 保存内层 HVC 的返回值，内层 `Err(())` 对应 `u64::MAX`。读取输出前先核对响应序列号。
+
+| 内层 `fid` | `event` | `x0` 指向的页内输出 |
+| --- | --- | --- |
+| `HVC_VMM = 1` | `HVC_VMM_LIST_VM = 0` | [`vmm_list_vm`](../../src/vmm/manager.rs) 写入 360 字节的 `VMInfoList`，包含计数和至多 8 条记录 |
+| `HVC_VMM = 1` | `HVC_VMM_GET_VM_ID = 8` | `get_vm_id` 写入 8 字节的 VMID |
+
+数据区从页首偏移 `DATA_OFFSET`（88 字节）开始。用户态通过 `x0` 提交页内偏移，EL2 的 [`submit`](../../src/kernel/hvc_generic.rs) 检查完整输出区的范围和对齐，再加上已注册的 IPA。新增同步调用时在这里声明参数规则，处理函数沿用原分发。禁止递归调用 `HVC_GENERIC`。会保留指针、等待其他核或重新获取 VM0 页表锁的调用需要单独审查。
+
+VM0 需要中断时，通过 [sysfs](build-and-test.md#qemu-linux--busybox-测试) 将 `/vm_service`（INTID 64）绑定到内建的 `uio_pdrv_genirq`。[`shyper-test uio`](../../tools/shyper-test/shyper-test.c) 独立打开对应的 UIO 设备，无需打开 `/dev/shyper`。同步查询不会触发通知。IVC 仍使用自身的队列和中断路径。
+
 ### Virtio 与 MVM 服务
 
 可模拟的 guest MMIO 访问经 [`data_abort_handler`](../../src/arch/aarch64/sync.rs) 到 [`EmuDev::handler`](../../src/device/emu.rs)。[Virtio MMIO](../../src/device/virtio/mmio.rs) 处理寄存器和队列通知，[队列包装](../../src/device/virtio/queue.rs) 使用 `virtq` 遍历描述符，具体设备处理程序通过 used ring 和中断完成请求。Mediated block 还经 [mediated.rs](../../src/device/virtio/mediated.rs)、[异步任务](../../src/kernel/async_task.rs) 和 HVC 与 MVM 协作。
@@ -49,4 +76,4 @@ Guest VA 经 guest Stage-1 翻译为 IPA，IPA 经 Stage-2 翻译为 PA。Hyperv
 - [`deps/virtq`](../../deps/virtq) 实现 split virtqueue 的直接和间接描述符遍历。[`deps/fp_switch`](../../deps/fp_switch) 包含惰性 FP 所有权决策与异常编码辅助函数。两个 crate 均可独立在宿主运行测试。
 - [`deps/libfdt-binding`](../../deps/libfdt-binding) 构建仓库内的 C `libfdt` 并生成绑定。[`deps/spin`](../../deps/spin) 是 `preempt` feature 使用的 irq-save `spin`，其他构建使用清单中的 crates.io `spin`。
 - [`deps/ffi_interface`](../../deps/ffi_interface) 提供 C ABI 包装宏，[`deps/raii`](../../deps/raii) 与 [`deps/raii-derive`](../../deps/raii-derive) 提供 RAII 辅助。
-- `shyper` 来自 Git 依赖 `libshyper`，版本由 [Cargo.lock](../../Cargo.lock) 锁定。它提供 VM 数量、VM 信息与 mediated block 结构等共享定义。改变共享 ABI 时需要核对 MVM 侧调用方。
+- Git 依赖 `libshyper` 提供 `VMInfo`、VM 数量上限和 mediated block 结构，版本由 [Cargo.lock](../../Cargo.lock) 锁定。VM0 的 C 测试工具用静态断言核对布局，并与模块共用 [ioctl 头文件](../../drivers/linux/shyper_bridge/shyper.h)。

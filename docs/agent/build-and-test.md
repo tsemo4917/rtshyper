@@ -48,21 +48,62 @@ TEXT_START=0x40080000 cargo build --locked --release --no-default-features --fea
 
 串口的 `ARM64 Image` 行记录入口、偏移、预留大小和 DTB 地址。DTB 放在首段 RAM 中第一个 2 MiB 对齐的基址，内核入口为基址加 `text_offset`。若间隙放不下 DTB，内核改用 DTB 之后的下一个对齐基址。QEMU 默认 DTB 地址为 `0x50000000`，自带内核入口为 `0x50080000`，零偏移镜像入口为 `0x50200000`。用 `cargo unit --test arm64_image` 验证[启动协议](https://docs.kernel.org/arch/arm64/booting.html)相关的解析和布局。
 
+## 单独编译 shyper_bridge
+
+[`drivers/linux/shyper_bridge/`](../../drivers/linux/shyper_bridge/) 可以独立构建。将 `KDIR` 指向目标 ARM64 Linux 的内核构建目录（分离构建时使用 `O=` 的输出目录）。内核需启用模块和 4 KiB 页，并备好生成的头文件、模块构建脚本和 `Module.symvers`。
+
+```sh
+cd drivers/linux/shyper_bridge
+make KDIR=/path/to/linux/build
+```
+
+默认产物为 `build/shyper_bridge.ko`，可用 `MO=/path/to/output` 指定输出目录。ARM64 主机默认使用本机编译器，其他主机默认使用 `aarch64-linux-gnu-` 前缀，可通过 `CROSS_COMPILE` 覆盖。清理时用相同的 `KDIR` 和 `MO` 运行 `make clean`。
+
+## 单独编译 shyper-test
+
+从仓库根目录运行以下命令，生成静态程序 `tools/shyper-test/build/shyper-test`。
+
+```sh
+make -C tools/shyper-test
+```
+
+[工具的 Makefile](../../tools/shyper-test/Makefile) 只需要 Linux C 工具链、静态 libc 和 [`shyper.h`](../../drivers/linux/shyper_bridge/shyper.h)，无需内核构建目录、Cargo 或 QEMU。ARM64 主机默认使用本机 GCC，其他主机默认使用 `aarch64-linux-gnu-gcc`。可覆盖 `CROSS_COMPILE` 或 `CC`。单独复制工具目录时，用 `SHYPER_INCLUDE=/path/to/include` 指定包含 `shyper.h` 的目录。用 `OUT_DIR` 指定输出目录，`make -C tools/shyper-test clean` 清理对应的程序。
+
 ## QEMU Linux + BusyBox 测试
 
-在仓库根目录使用 GNU Make 4.3 或更高版本。镜像缺失或 [配置](../../tests/qemu/) 更新时自动在本机交叉编译。
+在仓库根目录使用 GNU Make 4.3 或更高版本。镜像缺失或[测试源码](../../tests/qemu/)更新时自动在本机交叉编译。
 
 | 命令 | 用途 |
 | --- | --- |
-| `make run` | 使用 `root.img` 进入串口 [BusyBox shell](../../tests/qemu/shell)，提示符为 `vm0#`，输入 `exit` 关机 |
+| `make run` | 使用 `root.img` 进入串口 [BusyBox shell](../../tests/qemu/shell)，自动加载桥接模块。输入 `shyper-test list` 查询 VM，输入 `exit` 关机 |
 | `make test-qemu` | 使用 `test.img` 执行[自动测试](../../tests/qemu/init)，检查串口结果并关机 |
 | `make qemu-test-linux` | 仅构建 `build/qemu/` 下的 Linux `Image` 和两张 ext4 根盘 |
 
 除 EL2 工具链外，Ubuntu 需要 `gcc-aarch64-linux-gnu libc6-dev-arm64-cross build-essential bc bison flex libssl-dev libelf-dev e2fsprogs curl xz-utils bzip2 patch`。构建脚本[校验源码和补丁](../../tests/qemu/SHA256SUMS)，缓存在 `build/qemu/downloads/`。Linux 6.18.71 使用 ARM64 自带的 `virtconfig`，BusyBox 1.37.0 以 `defconfig` 为基础，启用静态链接并关闭引用 x86 指令的 `SHA1_HWACCEL`。可用 `JOBS=8` 限制并行度，或设置 `KERNEL_MIRROR` 指定包含 `v6.x/` 的内核镜像站目录。
 
+[构建脚本](../../tests/qemu/build.sh) 将 UIO 核心和通用中断驱动编入 Linux（`CONFIG_UIO=y`、`CONFIG_UIO_PDRV_GENIRQ=y`）。[桥接模块](../../drivers/linux/shyper_bridge/) 的构建产物位于 `build/qemu/shyper_bridge/shyper_bridge.ko`，两张根盘均将其安装到 `/lib/modules/`。[shyper-test](../../tools/shyper-test/shyper-test.c) 使用 `aarch64-linux-gnu-gcc -static` 编译，无需 Linux Rust 目标。
+
 QEMU 优先使用 `/usr/bin/qemu-system-aarch64`，可用 `QEMU=/path/to/qemu-system-aarch64` 覆盖。8 GiB 内存由文件支持，默认目录为 `/tmp`，可用 `QEMU_MEM_PATH=/path/to/dir` 指定其他可写目录。两张根盘均以快照方式运行，关机后写入丢弃。
 
-自动测试检查四个 CPU、ext4 根挂载、清页缓存后的 SHA256 和网关连通性。`build/qemu/serial.log` 需包含 `VM0 BusyBox test passed` 和 `Hypervisor shutdown`，超时 45 秒或缺少标记均判失败。
+自动测试检查四个 CPU、ext4 根挂载、清页缓存后的 SHA256 和网关连通性，再验证[同步 HVC](architecture.md#vm0-通用-hvc) 查询、参数校验、重连和模块重载。卸载桥接模块后独立测试 UIO 设备发现、中断禁用和重新使能。
+
+QEMU VM0 启动时不预留大页。[`init`](../../tests/qemu/init) 通过 sysfs 按需分配大页，耗尽 2 MiB 和 32 MiB 页池后再次运行 `shyper-test list`，最后释放大页。
+
+交互盘默认不绑定 UIO，`shyper-test list` 可直接运行。需要测试 IRQ 时，在 VM0 shell 中按需绑定并在用完后解绑。
+
+```sh
+device=/sys/bus/platform/devices/vm_service
+driver=/sys/bus/platform/drivers/uio_pdrv_genirq
+echo uio_pdrv_genirq > "$device/driver_override"
+echo vm_service > "$driver/bind"
+shyper-test uio
+echo vm_service > "$driver/unbind"
+echo > "$device/driver_override"
+```
+
+绑定期间可用 `shyper-test uio --wait` 等待外部中断，读出计数并重新使能。没有中断源时会在 5 秒后超时，`shyper-test list` 不会唤醒它。
+
+`make test-qemu` 在 `build/qemu/serial.log` 中检查各项通过标记和 `Hypervisor shutdown`，超时 45 秒、内核崩溃或缺少标记均判失败。
 
 ## QEMU 启动冒烟
 
