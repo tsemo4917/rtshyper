@@ -64,13 +64,21 @@ fn print_built_info() {
 
 pub fn init(cpu_id: usize, dtb: *mut core::ffi::c_void) -> ! {
     if cpu_id == 0 {
-        driver::init();
+        use board::{PlatOperation, Platform};
+        let firmware_dtb = dtb as usize;
+        let ram = Platform::boot_dtb(firmware_dtb)
+            .unwrap_or_else(|| panic!("boot DTB outside board RAM at {firmware_dtb:#x}"));
+        let image = mm::_image_start as usize..mm::_image_end as usize;
+        // SAFETY: Only the boot CPU runs here. The firmware buffer belongs
+        // to EL2 until physical_mem_init and is never borrowed by a guest.
+        let input = unsafe { dtb::read_boot_dtb(ram, image) }.expect("invalid boot DTB");
+        driver::init(input);
         banner::init();
         print_built_info();
         util::logger::logger_init().unwrap();
         mm::init(); // including heap and hypervisor VA space
 
-        dtb::init_vm0_dtb(dtb);
+        dtb::init_vm0_dtb(input);
         kernel::physical_mem_init();
         #[cfg(feature = "iommu")]
         kernel::iommu_init();

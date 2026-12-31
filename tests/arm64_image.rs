@@ -1,5 +1,7 @@
 #[path = "../src/config/arm64_image.rs"]
 mod arm64_image;
+#[path = "../src/dtb/mod.rs"]
+mod dtb;
 
 use arm64_image::Arm64Image;
 

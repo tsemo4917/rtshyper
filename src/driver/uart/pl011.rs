@@ -2,6 +2,16 @@ use tock_registers::interfaces::*;
 use tock_registers::register_structs;
 use tock_registers::registers::*;
 
+use super::{UartDriver, UartOperation};
+
+pub(super) const DRIVER: UartDriver = UartDriver {
+    name: "PL011",
+    compatible: &["arm,pl011", "brcm,bcm2835-pl011"],
+    mmio_size: size_of::<Pl011Mmio>(),
+    validate: |_| Ok(()),
+    start: Pl011Mmio::start,
+};
+
 const UART_FR_RXFF: u32 = 1 << 4;
 const UART_FR_TXFF: u32 = 1 << 5;
 
@@ -24,12 +34,11 @@ register_structs! {
     (0x040 => pub MaskedIntStatus: ReadOnly<u32>),
     (0x044 => pub IntClear: WriteOnly<u32>),
     (0x048 => pub DmaControl: ReadWrite<u32>),
-    (0x04c => _reserved_3),
-    (0x1000 => @END),
+    (0x04c => @END),
   }
 }
 
-impl super::UartOperation for Pl011Mmio {
+impl UartOperation for Pl011Mmio {
     #[inline]
     fn init(&self) {}
 

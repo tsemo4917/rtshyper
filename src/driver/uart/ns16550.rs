@@ -1,7 +1,26 @@
+use dtoolkit::{Node, Property};
 use tock_registers::interfaces::*;
 use tock_registers::register_bitfields;
 use tock_registers::register_structs;
 use tock_registers::registers::*;
+
+use super::{UartDriver, UartOperation};
+
+pub(super) const DRIVER: UartDriver = UartDriver {
+    name: "NS16550",
+    mmio_size: size_of::<Ns16550Mmio32>(),
+    compatible: &["ns16550", "ns16550a", "nvidia,tegra20-uart", "nvidia,tegra186-hsuart"],
+    validate: |node| {
+        // Ns16550Mmio32 uses byte accesses at four-byte intervals.
+        let shift = node.property("reg-shift").map(|p| p.value_as::<u32>());
+        let width = node.property("reg-io-width").map(|p| p.value_as::<u32>());
+        match (shift, width) {
+            (Some(Ok(2)), None | Some(Ok(1))) => Ok(()),
+            _ => Err("unsupported NS16550 register layout"),
+        }
+    },
+    start: Ns16550Mmio32::start,
+};
 
 register_bitfields! {
     u8,
@@ -304,7 +323,7 @@ register_structs! {
     }
 }
 
-impl super::UartOperation for Ns16550Mmio32 {
+impl UartOperation for Ns16550Mmio32 {
     #[inline]
     fn init(&self) {
         self.ISR_FCR.write(ISR_FCR::EN_FIFO::Mode16550);

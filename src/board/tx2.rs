@@ -18,7 +18,8 @@ impl PlatOperation for Platform {
     const UART_0_INT: usize = 32 + 0x70;
     const UART_1_INT: usize = 32 + 0x72;
 
-    const HYPERVISOR_UART_BASE: usize = Self::UART_1_ADDR;
+    const UART_ALIAS: Option<&'static str> = Some("serial2");
+    const UART_FALLBACK_BASE: usize = Self::UART_1_ADDR;
 
     const GICD_BASE: usize = 0x3881000;
     const GICC_BASE: usize = 0x3882000;

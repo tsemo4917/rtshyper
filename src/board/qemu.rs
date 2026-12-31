@@ -8,6 +8,13 @@ use super::platform_common::{
 pub struct Platform;
 
 impl PlatOperation for Platform {
+    fn boot_dtb(firmware_pa: usize) -> Option<core::ops::Range<usize>> {
+        // The gap between the two allocator regions is RAM reserved for boot data.
+        let ram = &PLAT_DESC.mem_desc;
+        let end = ram.regions[1].start;
+        (ram.base..end).contains(&firmware_pa).then_some(firmware_pa..end)
+    }
+
     const UART_0_ADDR: usize = 0x9000000;
     const UART_1_ADDR: usize = 0x9100000;
     const UART_2_ADDR: usize = 0x9110000;
@@ -15,7 +22,7 @@ impl PlatOperation for Platform {
     const UART_0_INT: usize = 32 + 0x70;
     const UART_1_INT: usize = 32 + 0x72;
 
-    const HYPERVISOR_UART_BASE: usize = Self::UART_0_ADDR;
+    const UART_ALIAS: Option<&'static str> = None; // /chosen/stdout-path
 
     const GICD_BASE: usize = 0x08000000;
     const GICC_BASE: usize = 0x08010000;

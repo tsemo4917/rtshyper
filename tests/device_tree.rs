@@ -3,10 +3,20 @@ extern crate alloc;
 #[allow(dead_code)]
 #[path = "../src/dtb/device_tree.rs"]
 mod device_tree;
+#[path = "../src/dtb/mod.rs"]
+mod dtb;
+#[allow(dead_code)]
+#[path = "../src/driver/uart/mod.rs"]
+mod uart;
+#[allow(dead_code)]
+#[path = "../src/util"]
+mod util {
+    pub mod device_ref;
+}
 
 use config::VmConfigEntry;
-use device_tree::{create_fdt, prepare_vm0_dtb, setup_fdt_vm0, DtbError};
-use dtoolkit::error::{BufferError, FdtMutError};
+use device_tree::{create_fdt, prepare_vm0_dtb, read_boot_dtb, setup_fdt_vm0, DtbError};
+use dtoolkit::error::{BufferError, FdtErrorKind, FdtMutError};
 use dtoolkit::fdt::Fdt;
 use dtoolkit::fdt_mut::FdtMut;
 use dtoolkit::memreserve::MemoryReservation;
@@ -14,10 +24,34 @@ use dtoolkit::{FromPropertyValue, Node, Property, Tree};
 
 mod arch {
     pub const PAGE_SIZE: usize = 4096;
+    pub struct Arch;
+    pub trait ArchTrait {
+        fn mem_translate(va: usize) -> Option<usize>;
+    }
+    impl ArchTrait for Arch {
+        fn mem_translate(va: usize) -> Option<usize> {
+            Some(va)
+        }
+    }
+    // Host tests use the input allocation's address directly.
+    pub const PLATFORM_PHYSICAL_LIMIT_GB: usize = usize::MAX >> 30;
+    pub trait Address {
+        fn pa2hva(self) -> usize;
+    }
+    impl Address for usize {
+        fn pa2hva(self) -> usize {
+            self
+        }
+    }
 }
 
 mod board {
     pub trait PlatOperation {
+        const UART_FALLBACK_BASE: usize = 0x9000000;
+        const UART_ALIAS: Option<&'static str> = None;
+        fn device_regions() -> &'static [core::ops::Range<usize>] {
+            &[0..0x40000000, 0xfc000000..0x1_00000000]
+        }
         const GICD_BASE: usize;
         const GICC_BASE: usize;
     }
@@ -216,6 +250,43 @@ fn qemu_template() -> Result<Vec<u8>, DtbError> {
     prepare_vm0_dtb(Fdt::new(&qemu_input()?)?)
 }
 
+fn boot_input(input: &[u8]) -> Result<Fdt<'_>, DtbError> {
+    let addr = input.as_ptr() as usize;
+    // SAFETY: The test mapping is the original, immutable allocation.
+    unsafe { read_boot_dtb(addr..addr + input.len(), 0..0) }
+}
+
+#[test]
+fn boot_dtb_checks_ram_and_image_boundaries_before_borrowing() {
+    let input = qemu_input().unwrap();
+    let start = input.as_ptr() as usize;
+    let end = start + input.len();
+    assert!(matches!(boot_input(&input[..7]), Err(DtbError::InvalidBootAddress(_))));
+    assert!(matches!(boot_input(&input[1..]), Err(DtbError::InvalidBootAddress(_))));
+    assert!(matches!(boot_input(&input[..input.len() - 1]), Err(DtbError::Parse(_))));
+
+    // SAFETY: The simulated EL2 image can only reduce the readable range.
+    let read = |image| unsafe { read_boot_dtb(start..end, image) };
+    assert!(matches!(read(start..end), Err(DtbError::InvalidBootAddress(_))));
+    assert!(matches!(read(end - 8..end), Err(DtbError::Parse(_))));
+    assert!(read(end..end + 8).is_ok());
+}
+
+#[test]
+fn boot_dtb_validates_magic_size_and_structure() {
+    let input = qemu_input().unwrap();
+    let structure = u32::from_be_bytes(input[8..12].try_into().unwrap()) as usize;
+    for (offset, value, expected) in [
+        (0, 0, FdtErrorKind::InvalidMagic),
+        (4, u32::MAX, FdtErrorKind::InvalidLength),
+        (structure, 0, FdtErrorKind::BadToken(0)),
+    ] {
+        let mut corrupt = input.clone();
+        corrupt[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        assert!(matches!(boot_input(&corrupt), Err(DtbError::Parse(e)) if e.kind == expected));
+    }
+}
+
 #[test]
 fn firmware_padding_does_not_change_the_boot_layout() {
     let mut input = qemu_input().unwrap();
@@ -244,7 +315,9 @@ fn rejects_invalid_or_truncated_vm0_dtb() {
 
 #[test]
 fn vm0_reuses_template_without_accumulating_edits() {
-    let template = qemu_template().unwrap();
+    let input = qemu_input().unwrap();
+    let original = input.clone();
+    let template = prepare_vm0_dtb(boot_input(&input).unwrap()).unwrap();
     let config = VmConfigEntry::new("console=ttyAMA0\0");
     let mut bytes = template.clone();
     setup_fdt_vm0(&config, &mut bytes).unwrap();
@@ -280,6 +353,7 @@ fn vm0_reuses_template_without_accumulating_edits() {
     let mut second = template.clone();
     setup_fdt_vm0(&config, &mut second).unwrap();
     assert_eq!(second, bytes);
+    assert_eq!(input, original);
 }
 
 #[test]
@@ -324,4 +398,76 @@ fn guest_service_includes_configured_mmio_range() {
     let bytes = create_fdt(&config).unwrap();
     let tree = Fdt::new(&bytes).unwrap();
     assert_eq!(value::<[u64; 2]>(tree, "/shyper", "reg"), [0xa002000, 0x1000]);
+}
+
+#[test]
+fn el2_uses_the_assigned_port_and_its_compatible_list() -> Result<(), FdtMutError> {
+    let mut bytes = Vec::new();
+    let mut tree = FdtMut::create(&mut bytes)?;
+    let mut root = tree.root_mut();
+    root.add_property("#size-cells", 2u32)?;
+    root.add_child("chosen")?
+        .add_property("stdout-path", "/serial@9000000:115200n8")?;
+    root.add_child("aliases")?.add_property("serial2", "/console@c280000")?;
+    let mut guest = root.add_child("serial@9000000")?;
+    guest.add_property("reg", [0x9000000u64, 0x1000])?;
+    guest.add_property("compatible", "vendor,uart\0arm,pl011")?;
+    let mut el2 = root.add_child("console@c280000")?;
+    el2.add_property("reg", [0xc280000u64, 0x40])?;
+    el2.add_property("compatible", "nvidia,tegra186-hsuart")?;
+    el2.add_property("reg-shift", 2u32)?;
+
+    let input = tree.as_read_only();
+    let (driver, base) = uart::detect(input, None).unwrap();
+    assert_eq!((driver.name, base), ("PL011", Some(0x9000000)));
+    let (driver, base) = uart::detect(input, Some("serial2")).unwrap();
+    assert_eq!((driver.name, base), ("NS16550", Some(0xc280000)));
+    assert_eq!(uart::detect(input, Some("missing")).unwrap().1, None);
+
+    // The first matching compatible wins even though PL011 is registered first.
+    let mut port = tree.find_node_mut("/serial@9000000").unwrap();
+    port.property_mut("compatible")
+        .unwrap()
+        .set_value("ns16550a\0arm,pl011")?;
+    assert!(matches!(
+        uart::detect(tree.as_read_only(), None),
+        Err("unsupported NS16550 register layout")
+    ));
+    tree.find_node_mut("/serial@9000000")
+        .unwrap()
+        .add_property("reg-shift", 2u32)?;
+    assert_eq!(uart::detect(tree.as_read_only(), None).unwrap().0.name, "NS16550");
+    Ok(())
+}
+
+#[test]
+fn uart_uses_reg_and_only_falls_back_when_missing() -> Result<(), FdtMutError> {
+    let mut bytes = Vec::new();
+    let mut tree = FdtMut::create(&mut bytes)?;
+    let mut root = tree.root_mut();
+    root.add_child("chosen")?
+        .add_property("stdout-path", "serial1:115200n8")?;
+    root.add_child("aliases")?.add_property("serial1", "/console")?;
+    root.add_child("console")?.add_property("compatible", "arm,pl011")?;
+    assert_eq!(uart::detect(tree.as_read_only(), None).unwrap().1, None);
+
+    let mut port = tree.find_node_mut("/console").unwrap();
+    port.add_property("reg", [0u32, 0x9040000, 0x1000])?;
+    assert_eq!(uart::detect(tree.as_read_only(), None).unwrap().1, Some(0x9040000));
+    let mut port = tree.find_node_mut("/console").unwrap();
+    port.property_mut("reg")
+        .unwrap()
+        .set_value([0u32, 0x40000000, 0x1000])?;
+    assert!(uart::detect(tree.as_read_only(), None).is_err());
+    Ok(())
+}
+
+#[test]
+fn pi4_serial0_uses_the_translated_soc_address() {
+    for path in ["image/pi4.dtb", "image/pi4_0.dtb", "image/pi4_fin.dtb"] {
+        let bytes = std::fs::read(path).unwrap();
+        let input = Fdt::new(&bytes).unwrap();
+        let (driver, base) = uart::detect(input, Some("serial0")).unwrap();
+        assert_eq!((driver.name, base), ("PL011", Some(0xfe201400)));
+    }
 }

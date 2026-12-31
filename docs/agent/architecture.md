@@ -5,7 +5,7 @@
 ## 从上电到 VM0
 
 1. [链接脚本](../../linkers/aarch64.ld) 将 `_start` 所在的 `.text.boot.entry` 放在 `TEXT_START`。[EL2 启动代码](../../src/arch/aarch64/start.rs) 保存引导程序传入的 DTB 指针，设置栈和页表，初始化 EL2 寄存器和异常向量。其他物理核经 `_secondary_start` 进入。
-2. [主初始化 `init`](../../src/main.rs) 在主核上启动驱动和日志，初始化堆、hypervisor VA 空间、DTB 和物理内存，并按 feature 初始化 IOMMU。各核初始化 CPU 和定时器，经 barrier 同步，再执行 feature 控制的 hypervisor self-coloring。
+2. [主初始化 `init`](../../src/main.rs) 在主核上只读校验启动 DTB，初始化串口、日志、堆和 hypervisor VA 空间，再复制出 VM0 DTB 模板，初始化物理内存和可选的 IOMMU。各核初始化 CPU 和定时器，经 barrier 同步，再执行 feature 控制的 hypervisor self-coloring。
 3. 主核调用 [`vm_init`](../../src/vmm/init.rs) 注册板级 VM0 配置并创建 VM0，再由 [`vmm_boot_vm`](../../src/vmm/manager.rs) 唤醒其启动 vCPU。调度器选中 vCPU 后，由 `context_vm_entry` 恢复上下文并进入 guest。
 
 ## 模块与边界
@@ -23,6 +23,8 @@
 | [`src/dtb`](../../src/dtb)、[`dts`](../../dts) 与 [`image`](../../image) | EL2 使用 `dtoolkit` 修改 VM0 的设备树并为其他 VM 生成设备树。`dts` 收录设备树源文件，`image` 包含 guest 内核、DTB 和根文件系统相关制品。 |
 
 [`build.rs`](../../build.rs) 将 `TEXT_START` 传给链接器，按板级设置 `VM0_IMAGE_PATH` 和 `CORE_NUM`，并生成供启动日志使用的构建信息。板级配置和构建信息从 Cargo 的 `OUT_DIR` 加载。
+
+[EL2 串口](../../src/driver/uart/mod.rs) 按板级别名或 `/chosen/stdout-path` 定位节点，按 `compatible` 顺序匹配已编入的驱动，从 `reg` 和 `ranges` 解析物理地址。仅在缺少节点或 `reg` 时使用板级备用地址。寄存器布局或映射无效时，通过备用串口报告错误并停止启动。
 
 ### 物理核配置与启动
 

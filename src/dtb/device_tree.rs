@@ -1,5 +1,6 @@
 use alloc::string::ToString;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use dtoolkit::error::{BufferError, FdtMutError, FdtParseError};
 use dtoolkit::fdt::{Fdt, FdtOptions};
@@ -7,16 +8,20 @@ use dtoolkit::fdt_mut::{FdtBuffer, FdtMut, FdtNodeMut};
 use dtoolkit::standard::NodeStandard;
 use dtoolkit::{Node, Property, ToPropertyValue};
 
-use crate::arch::PAGE_SIZE;
+use crate::arch::{Address, PAGE_SIZE, PLATFORM_PHYSICAL_LIMIT_GB};
 use crate::board::{PlatOperation, Platform};
 use crate::config::{DtbDevType, VmConfigEntry, VmDtbDevConfig, VmEmulatedDeviceConfig, VmRegion};
 use crate::device::EmuDeviceType;
+use crate::dtb::{DTB_ALIGNMENT, MAX_DTB_SIZE};
 use crate::vmm::CPIO_RAMDISK;
 
 pub static SYSTEM_FDT: spin::Once<Vec<u8>> = spin::Once::new();
+const FDT_HEADER_SIZE: usize = 40;
 
 #[derive(Debug, derive_more::From)]
 pub enum DtbError {
+    #[from(ignore)]
+    InvalidBootAddress(usize),
     Parse(FdtParseError),
     Edit(FdtMutError),
     Buffer(BufferError),
@@ -47,11 +52,8 @@ fn check_vm0_size(requested: usize, capacity: usize) -> Result<(), BufferError> 
 }
 
 pub fn setup_fdt_vm0(config: &VmConfigEntry, dtb: &mut Vec<u8>) -> Result<(), DtbError> {
-    // The template includes boot layout padding. Use the header's totalsize
-    // as the Vec length during edits, keeping the spare allocation available.
-    let reserved = dtb.len();
-    dtb.truncate(dtb.as_slice().data().len());
-    let mut fdt = FdtMut::new(&mut *dtb)?;
+    // Bound edits to the VM0 image reservation even if the Vec could grow.
+    let mut fdt = FdtMut::new(dtb.as_mut_slice())?;
     let mut root = fdt.root_mut();
     // The original VM0 binding allowed at most four memory regions.
     let regions = config.memory_region();
@@ -94,24 +96,34 @@ pub fn setup_fdt_vm0(config: &VmConfigEntry, dtb: &mut Vec<u8>) -> Result<(), Dt
         move_leaf(&mut root, name, name)?;
     }
     fdt.compact();
-    check_vm0_size(dtb.len(), reserved).map_err(FdtMutError::Resize)?;
+    dtb.truncate(dtb.as_slice().data().len());
     Ok(())
 }
 
-pub fn init_vm0_dtb(dtb: *mut core::ffi::c_void) {
-    if dtb.is_null() {
-        log::error!("dtb is null");
-        return;
+/// Read the boot CPU's input through the early PA-to-HVA mapping.
+///
+/// # Safety
+/// The board must supply readable RAM which remains immutable for the borrow.
+/// Finish using it before physical memory initialization can recycle the pages.
+pub unsafe fn read_boot_dtb<'a>(ram: Range<usize>, image: Range<usize>) -> Result<Fdt<'a>, DtbError> {
+    let pa = ram.start;
+    let mut end = ram.end.min(PLATFORM_PHYSICAL_LIMIT_GB << 30);
+    if pa < image.start {
+        end = end.min(image.start);
     }
-    #[cfg(feature = "pi4")]
-    let dtb = 0xf000_0000usize as *const u8;
+    let available = end.saturating_sub(pa).min(MAX_DTB_SIZE);
+    if pa == 0 || pa % DTB_ALIGNMENT != 0 || image.contains(&pa) || available < FDT_HEADER_SIZE {
+        return Err(DtbError::InvalidBootAddress(pa));
+    }
 
+    // SAFETY: The prefix is readable. dtoolkit checks magic and totalsize
+    // against this bound before borrowing and validating the whole blob.
+    let options = FdtOptions::new().max_size(available);
+    Ok(unsafe { Fdt::from_raw_with_options(pa.pa2hva() as *const u8, options) }?)
+}
+
+pub fn init_vm0_dtb(input: Fdt<'_>) {
     SYSTEM_FDT.call_once(|| {
-        // SAFETY: The boot CPU has an identity mapping of the firmware-provided
-        // DTB (the fixed template on Pi 4) until physical memory initialization.
-        // Only borrow the header-declared bytes while making the owned template.
-        let input = unsafe { Fdt::from_raw_with_options(dtb.cast(), FdtOptions::new().max_size(2 << 20)) }
-            .expect("invalid VM0 DTB");
         let template = prepare_vm0_dtb(input).expect("failed to prepare VM0 DTB");
         log::info!(
             "VM0 DTB: input {} bytes, reserved {} bytes",
@@ -227,7 +239,7 @@ fn packed_size(input: Fdt<'_>) -> usize {
     // ends with size_dt_strings and size_dt_struct. totalsize can include
     // substantial trailing padding (QEMU supplies a 1 MiB buffer).
     let block_size = |offset: usize| u32::from_be_bytes(input.data()[offset..offset + 4].try_into().unwrap()) as usize;
-    40 + (input.memory_reservations().count() + 1) * 16 + block_size(32) + block_size(36)
+    FDT_HEADER_SIZE + (input.memory_reservations().count() + 1) * 16 + block_size(32) + block_size(36)
 }
 
 pub(crate) fn prepare_vm0_dtb(input: Fdt<'_>) -> Result<Vec<u8>, DtbError> {
@@ -239,12 +251,17 @@ pub(crate) fn prepare_vm0_dtb(input: Fdt<'_>) -> Result<Vec<u8>, DtbError> {
     // SYSTEM_FDT.len() is the space reserved by the ARM64 image layout.
     // The DTB header tracks only the active bytes inside that allocation.
     let reserved = size.next_multiple_of(PAGE_SIZE) + PAGE_SIZE;
-    let mut bytes = Vec::with_capacity(reserved.max(input.data().len()));
+    check_vm0_size(reserved, MAX_DTB_SIZE)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(reserved.max(input.data().len()))
+        .map_err(BufferError::from)?;
     bytes.extend_from_slice(input.data());
 
     #[cfg(not(feature = "pi4"))]
     {
-        let mut fdt = FdtMut::new(&mut bytes)?;
+        // The bytes are still an exact copy of the validated input Fdt.
+        let mut fdt = FdtMut::new_unchecked(&mut bytes);
         if let Some(mut chosen) = fdt.find_node_mut("/chosen") {
             chosen.remove_property("linux,initrd-start");
             chosen.remove_property("linux,initrd-end");

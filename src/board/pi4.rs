@@ -8,13 +8,18 @@ use super::platform_common::{
 pub struct Platform;
 
 impl PlatOperation for Platform {
+    fn boot_dtb(_firmware_pa: usize) -> Option<core::ops::Range<usize>> {
+        // U-Boot loads the VM0 template at 0xf0000000, below the EL2 image.
+        Some(PLAT_DESC.mem_desc.regions[0].clone())
+    }
+
     const UART_0_ADDR: usize = 0xFE201000;
     const UART_1_ADDR: usize = 0xFE201400;
 
     const UART_0_INT: usize = 32 + 0x79;
     const UART_1_INT: usize = 32 + 0x79;
 
-    const HYPERVISOR_UART_BASE: usize = Self::UART_0_ADDR;
+    const UART_ALIAS: Option<&'static str> = Some("serial0");
 
     const GICD_BASE: usize = 0xFF841000;
     const GICC_BASE: usize = 0xFF842000;

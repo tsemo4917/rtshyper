@@ -3,9 +3,10 @@
 
 use core::ops::Range;
 
+use crate::dtb::{DTB_ALIGNMENT, MAX_DTB_SIZE};
+
 const HEADER_SIZE: usize = 64;
 const IMAGE_ALIGNMENT: usize = 2 << 20;
-const MAX_DTB_SIZE: usize = 2 << 20;
 const LEGACY_OFFSET: usize = 0x80000;
 const BIG_ENDIAN: u64 = 1;
 const ANY_PLACEMENT: u64 = 1 << 3;
@@ -88,7 +89,7 @@ impl Arm64Image {
 
         // Keep the DTB near the selected base for older kernels (pre-v4.2).
         let dtb_ipa = fixed_dtb.unwrap_or(base);
-        if dtb_ipa % 8 != 0 || !(1..=MAX_DTB_SIZE).contains(&dtb_size) {
+        if dtb_ipa % DTB_ALIGNMENT != 0 || !(1..=MAX_DTB_SIZE).contains(&dtb_size) {
             return Err("invalid ARM64 DTB alignment or size");
         }
         let dtb = dtb_ipa..dtb_ipa.checked_add(dtb_size).ok_or("DTB end overflow")?;

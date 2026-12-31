@@ -37,13 +37,24 @@ pub struct PlatformConfig {
 }
 
 pub trait PlatOperation {
+    /// Start of the boot DTB and the end of the contiguous RAM available to it (PAs).
+    fn boot_dtb(firmware_pa: usize) -> Option<Range<usize>> {
+        let ram = super::PLAT_DESC
+            .mem_desc
+            .regions
+            .iter()
+            .find(|r| r.contains(&firmware_pa))?;
+        Some(firmware_pa..ram.end)
+    }
+
     // must offer UART_0 and UART_1 address
     const UART_0_ADDR: usize;
     const UART_1_ADDR: usize;
     const UART_2_ADDR: usize = usize::MAX;
 
-    // must offer hypervisor used uart
-    const HYPERVISOR_UART_BASE: usize;
+    // None selects /chosen/stdout-path. The fixed PA is only a fallback.
+    const UART_ALIAS: Option<&'static str>;
+    const UART_FALLBACK_BASE: usize = Self::UART_0_ADDR;
 
     const UART_0_INT: usize = usize::MAX;
     const UART_1_INT: usize = usize::MAX;
