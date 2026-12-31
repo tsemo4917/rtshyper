@@ -44,9 +44,36 @@ TEXT_START=0x40080000 cargo build --locked --release --no-default-features --fea
 
 ## 更换 QEMU VM0 内核
 
-用 `make qemu VM0_IMAGE_PATH=/path/to/Image` 构建，或用 `make run VM0_IMAGE_PATH=/path/to/Image DISK=/path/to/root.img,format=raw` 启动指定镜像。也可在 Cargo 命令前设置同名环境变量。内核须为未压缩的小端 AArch64 Linux `Image`，路径可为绝对路径或相对仓库根目录。仅传 `DISK` 时沿用 `image/Image_vanilla`，仅传 `VM0_IMAGE_PATH` 时不挂磁盘。
+用 `make qemu VM0_IMAGE_PATH=/path/to/Image` 构建，或用 `make run VM0_IMAGE_PATH=/path/to/Image DISK=/path/to/root.img,format=raw` 启动指定镜像。也可在 Cargo 命令前设置同名环境变量。内核须为未压缩的小端 AArch64 Linux `Image`，路径可为绝对路径或相对仓库根目录。仅传 `DISK` 时沿用 `image/Image_vanilla`，仅传 `VM0_IMAGE_PATH` 时不挂磁盘。直接引导默认挂载第一分区 `/dev/vda1`。旧的裸 ext4 根盘需先迁移到带分区表的磁盘。
 
 串口的 `ARM64 Image` 行记录入口、偏移、预留大小和 DTB 地址。DTB 放在首段 RAM 中第一个 2 MiB 对齐的基址，内核入口为基址加 `text_offset`。若间隙放不下 DTB，内核改用 DTB 之后的下一个对齐基址。QEMU 默认 DTB 地址为 `0x50000000`，自带内核入口为 `0x50080000`，零偏移镜像入口为 `0x50200000`。用 `cargo unit --test arm64_image` 验证[启动协议](https://docs.kernel.org/arch/arm64/booting.html)相关的解析和布局。
+
+## QEMU VM0 固件引导
+
+`VM0_IMAGE_PATH` 指定 RT-Shyper 嵌入并在 VM0 中执行的首个镜像，`DISK` 指定 VM0 的 Virtio 磁盘。默认的 `make run` 直接引导 Linux。要让 VM0 自行从盘启动系统，将镜像路径设为 `build/qemu/u-boot.bin`。外层 QEMU 仍用 `-kernel` 启动 RT-Shyper。两条路径共用 `qemu` feature 和 `TEXT_START=0x40080000`。
+
+```sh
+# 仅构建含 U-Boot 的 RT-Shyper
+make qemu VM0_IMAGE_PATH=build/qemu/u-boot.bin
+
+# 从同一张 BusyBox 盘分别直接引导和经 U-Boot 引导
+make run
+make run VM0_IMAGE_PATH=build/qemu/u-boot.bin DISK=build/qemu/root.img,format=raw,snapshot=on
+
+# 使用同一固件启动自备的 AArch64 云盘
+make run VM0_IMAGE_PATH=build/qemu/u-boot.bin DISK=/path/to/jammy-server-cloudimg-arm64.img,format=qcow2,snapshot=on
+
+# 分别测试直接引导和 U-Boot 引导
+make test-qemu
+make test-qemu VM0_IMAGE_PATH=build/qemu/u-boot.bin
+```
+
+[Makefile](../../Makefile) 识别自带镜像的相对路径和绝对路径，文件缺失或构建输入更新时自动生成。可用 `make build/qemu/u-boot.bin` 单独构建固件。除 EL2 工具链外，Ubuntu 需要 `build-essential gcc-aarch64-linux-gnu bc bison flex libssl-dev python3 curl ca-certificates`。下载缓存位于 `build/qemu/downloads/`，可用 `JOBS=8` 限制并行度。
+
+[构建脚本](../../scripts/qemu-uboot/build.sh)下载并校验 U-Boot v2025.07，在临时目录使用 [rtshyper_defconfig](../../scripts/qemu-uboot/rtshyper_defconfig) 和 [rtshyper.env](../../scripts/qemu-uboot/rtshyper.env) 构建。脚本传入空的 `CONFIG_SYS_CONFIG_NAME` 跳过上游固定 RAM 基址的板级头文件，用 `KCPPFLAGS` 设置 VM0 基址、ARM64 Image 头和相对栈。这些参数不会全部反映在 `.config` 中，复现构建时请使用上述 Make 目标。
+
+- **自备磁盘**。使用自备盘时只需构建固件和 EL2。U-Boot 可识别 MBR 和 GPT 分区表。磁盘需要提供可引导内容，例如 EFI 系统分区上的 `/EFI/BOOT/BOOTAA64.EFI` 或 extlinux 配置 `/boot/extlinux/extlinux.conf` 及其引用的内核。示例中的 `snapshot=on` 会丢弃写入。仅传 `VM0_IMAGE_PATH` 时，`make run` 和 `make debug` 不挂盘。
+- **自带磁盘**。两种引导方式共用下文的 `root.img` 和 `test.img`。指定仓库的 U-Boot 路径运行 `make test-qemu` 时，额外核对串口中的 U-Boot 标记和读取 `/boot/Image` 的记录。
 
 ## 单独编译 shyper_bridge
 
@@ -77,9 +104,11 @@ make -C tools/shyper-test
 | --- | --- |
 | `make run` | 使用 `root.img` 进入串口 [BusyBox shell](../../tests/qemu/shell)，自动加载桥接模块。输入 `shyper-test list` 查询 VM，输入 `exit` 关机 |
 | `make test-qemu` | 使用 `test.img` 执行[自动测试](../../tests/qemu/init)，检查串口结果并关机 |
-| `make qemu-test-linux` | 仅构建 `build/qemu/` 下的 Linux `Image` 和两张 ext4 根盘 |
+| `make qemu-test-linux` | 仅构建 `build/qemu/` 下的 Linux `Image` 和两张 GPT 磁盘 |
 
-除 EL2 工具链外，Ubuntu 需要 `gcc-aarch64-linux-gnu libc6-dev-arm64-cross build-essential bc bison flex libssl-dev libelf-dev e2fsprogs curl xz-utils bzip2 patch`。构建脚本[校验源码和补丁](../../tests/qemu/SHA256SUMS)，缓存在 `build/qemu/downloads/`。Linux 6.18.71 使用 ARM64 自带的 `virtconfig`，BusyBox 1.37.0 以 `defconfig` 为基础，启用静态链接并关闭引用 x86 指令的 `SHA1_HWACCEL`。可用 `JOBS=8` 限制并行度，或设置 `KERNEL_MIRROR` 指定包含 `v6.x/` 的内核镜像站目录。
+两张磁盘都使用 GPT，唯一的 64 MiB ext4 分区同时存放根文件系统、`/boot/Image` 和 [`/boot/extlinux/extlinux.conf`](../../tests/qemu/extlinux.conf)。两张盘只更换 `/sbin/init`。直接引导使用 EL2 内嵌的内核，U-Boot 读取盘内的同一份内核。两者沿用 [QEMU VM0](../../src/config/qemu_def.rs) 传入的设备树和启动参数，根设备均为 `/dev/vda1`。
+
+除 EL2 工具链外，Ubuntu 需要 `gcc-aarch64-linux-gnu libc6-dev-arm64-cross build-essential bc bison flex libssl-dev libelf-dev e2fsprogs gdisk curl xz-utils bzip2 patch`。构建脚本[校验源码和补丁](../../tests/qemu/SHA256SUMS)，缓存在 `build/qemu/downloads/`。Linux 6.18.71 使用 ARM64 自带的 `virtconfig`，BusyBox 1.37.0 以 `defconfig` 为基础，启用静态链接并关闭引用 x86 指令的 `SHA1_HWACCEL`。可用 `JOBS=8` 限制并行度，或设置 `KERNEL_MIRROR` 指定包含 `v6.x/` 的内核镜像站目录。
 
 [构建脚本](../../tests/qemu/build.sh) 将 UIO 核心和通用中断驱动编入 Linux（`CONFIG_UIO=y`、`CONFIG_UIO_PDRV_GENIRQ=y`）。[桥接模块](../../drivers/linux/shyper_bridge/) 的构建产物位于 `build/qemu/shyper_bridge/shyper_bridge.ko`，两张根盘均将其安装到 `/lib/modules/`。[shyper-test](../../tools/shyper-test/shyper-test.c) 使用 `aarch64-linux-gnu-gcc -static` 编译，无需 Linux Rust 目标。
 
@@ -133,7 +162,7 @@ echo > "$device/driver_override"
 )
 ```
 
-两条标记分别确认 EL2 初始化结束和 VM0 进入 Linux。超时退出码 `124` 需要结合日志判断。无磁盘用例会在 Linux 尝试挂载 `/dev/vda` 时报告根文件系统不可用，覆盖范围到 guest 内核启动为止。使用自备磁盘时，`make run DISK=vm0.img` 保留宿主 TCP 端口 `5555` 到 guest `22` 的转发。默认的 BusyBox 环境不转发端口。
+两条标记分别确认 EL2 初始化结束和 VM0 进入 Linux。超时退出码 `124` 需要结合日志判断。无磁盘用例会在 Linux 尝试挂载 `/dev/vda1` 时报告根文件系统不可用，覆盖范围到 guest 内核启动为止。使用自备磁盘时，`make run DISK=vm0.img` 保留宿主 TCP 端口 `5555` 到 guest `22` 的转发。默认的 BusyBox 环境不转发端口。
 
 ### GDB 启动调试
 

@@ -74,11 +74,38 @@ upload: build
 	@scp ${TARGET_DIR}/${UBOOT_IMAGE} ${TFTP_SERVER}/${UBOOT_IMAGE}
 	@echo "tftp 0x8a000000 \$${serverip}:${UBOOT_IMAGE}; bootm start 0x8a000000 - 0x80000000; bootm loados; bootm go"
 
-qemu:
+VM0_KERNEL := build/qemu/Image
+VM0_UBOOT := build/qemu/u-boot.bin
+VM0_DISKS := build/qemu/root.img build/qemu/test.img
+
+# Match relative and absolute paths to generated files. Leave external inputs
+# and the original QEMU drive options untouched.
+qemu_path = $(patsubst $(CURDIR)/%,%,$(abspath $(1)))
+comma := ,
+
+QEMU_NETDEV = user,id=n0,hostfwd=tcp::5555-:22
+ifneq ($(filter run debug,$(MAKECMDGOALS)),)
+ifeq ($(strip $(VM0_IMAGE_PATH)$(DISK)),)
+export VM0_IMAGE_PATH := $(VM0_KERNEL)
+DISK := build/qemu/root.img,format=raw,snapshot=on
+endif
+DISK_PATH := $(firstword $(subst $(comma), ,$(DISK)))
+VM0_DISK_TARGET := $(filter $(VM0_DISKS),$(call qemu_path,$(DISK_PATH)))
+ifneq ($(VM0_DISK_TARGET),)
+qemu: $(VM0_DISK_TARGET)
+QEMU_NETDEV := user,id=n0,restrict=on
+endif
+endif
+
+VM0_IMAGE_TARGET := $(call qemu_path,$(VM0_IMAGE_PATH))
+qemu: $(filter $(VM0_KERNEL) $(VM0_UBOOT),$(VM0_IMAGE_TARGET))
 	$(MAKE) build BOARD=qemu TEXT_START=0x40080000
 
-VM0_IMAGES := build/qemu/Image build/qemu/root.img build/qemu/test.img
-VM0_SOURCES := $(wildcard tests/qemu/*) \
+$(VM0_UBOOT): scripts/qemu-common.sh $(wildcard scripts/qemu-uboot/*)
+	scripts/qemu-uboot/build.sh
+
+VM0_IMAGES := $(VM0_KERNEL) $(VM0_DISKS)
+VM0_SOURCES := scripts/qemu-common.sh $(wildcard tests/qemu/*) \
     $(addprefix drivers/linux/shyper_bridge/,Makefile shyper.h shyper_bridge.c) \
     tools/shyper-test/Makefile tools/shyper-test/shyper-test.c
 qemu-test-linux: $(VM0_IMAGES)
@@ -86,15 +113,22 @@ qemu-test-linux: $(VM0_IMAGES)
 $(VM0_IMAGES) &: $(VM0_SOURCES)
 	tests/qemu/build.sh
 
+ifeq ($(VM0_IMAGE_TARGET),$(VM0_UBOOT))
+test-qemu: $(VM0_UBOOT)
+UBOOT_MARKERS := 'U-Boot ' 'Retrieving file: /boot/Image'
+endif
+
+# Finish shared images in the parent make before the recursive run starts.
 test-qemu: qemu-test-linux
-	$(MAKE) run VM0_IMAGE_PATH=build/qemu/Image DISK=build/qemu/test.img,format=raw,snapshot=on \
+	$(MAKE) run VM0_IMAGE_PATH="$(or $(VM0_IMAGE_PATH),$(VM0_KERNEL))" DISK=build/qemu/test.img,format=raw,snapshot=on \
 	    QEMU_NETDEV=user,id=n0,restrict=on QEMU="timeout 45s $(QEMU)" \
 	    QEMU_SERIAL_OPTIONS="-chardev stdio,id=uart,logfile=build/qemu/serial.log -serial chardev:uart"
 	@! grep -Ei 'VM0 test FAILED|Kernel panic|panicked at|Oops:' build/qemu/serial.log
 	@# Both the normal and HugeTLB-exhausted queries must list QEMU's VM0.
 	@test "$$(grep -Ec '^0[[:space:]]+supervisor[[:space:]]' build/qemu/serial.log)" -ge 2 || \
 	    { echo 'Expected supervisor in both VM lists'; exit 1; }
-	@for marker in 'VM0 GET_VMID and LIST_VM passed' 'VM0 HVC frame validation passed' \
+	@for marker in $(UBOOT_MARKERS) 'VM0 /dev/vda1 SHA256 verified' \
+	    'VM0 GET_VMID and LIST_VM passed' 'VM0 HVC frame validation passed' \
 	    'VM0 bridge error handling passed' 'VM0 bridge reload passed' 'VM0 HugeTLB 2M and 32M passed' \
 	    'VM0 UIO IRQ control passed' 'VM0 BusyBox test passed' 'Hypervisor shutdown'; do \
 	    grep -qF "$$marker" build/qemu/serial.log || { echo "Missing $$marker"; exit 1; }; \
@@ -119,17 +153,6 @@ QEMU_OPTIONS += -display none -global virtio-mmio.force-legacy=false -kernel ${T
 QEMU_SERIAL_OPTIONS = -serial mon:stdio #\
 	-serial telnet:localhost:12345,server
 QEMU_OPTIONS += $(QEMU_SERIAL_OPTIONS)
-
-QEMU_NETDEV = user,id=n0,hostfwd=tcp::5555-:22
-# Only the default run uses the interactive BusyBox image.
-ifneq ($(filter run debug,$(MAKECMDGOALS)),)
-ifeq ($(strip $(VM0_IMAGE_PATH)$(DISK)),)
-qemu: qemu-test-linux
-export VM0_IMAGE_PATH := build/qemu/Image
-DISK := build/qemu/root.img,format=raw,snapshot=on
-QEMU_NETDEV := user,id=n0,restrict=on
-endif
-endif
 
 QEMU_NETWORK_OPTIONS = -netdev $(QEMU_NETDEV) -device virtio-net-device,bus=virtio-mmio-bus.24,netdev=n0
 QEMU_OPTIONS += $(QEMU_NETWORK_OPTIONS)

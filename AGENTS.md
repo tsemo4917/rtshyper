@@ -6,6 +6,7 @@ RT-Shyper 是面向混合关键系统的 AArch64 裸机 hypervisor，运行在 E
 
 | 任务 | 入口 |
 | --- | --- |
+| 简化代码、设计配置或评审维护成本 | [代码简化与可维护性](docs/agent/task-guide.md#代码简化与可维护性) |
 | 理解从上电到 VM0 启动、查找模块或接口 | [架构导览](docs/agent/architecture.md) |
 | 配置工具链、编译、测试或运行 QEMU | [构建与验证](docs/agent/build-and-test.md) |
 | 修改 VM0 通用 HVC、Linux 驱动、用户态工具或运行时配置 | [VM0 开发约定](docs/agent/task-guide.md#vm0-开发约定) |

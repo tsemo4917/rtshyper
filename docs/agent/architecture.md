@@ -30,7 +30,9 @@
 
 [`Arm64Image::parse(bytes)`](../../src/config/arm64_image.rs) 从字节切片解析镜像头。QEMU、TX2 和 Pi 4 只向 `linux_vm0` 传入 VM0 的首段 RAM。[`VmImageConfig::from_linux_image`](../../src/config/configure.rs) 根据镜像头、guest RAM 区间和 DTB 大小计算启动地址，也可指定首选基址和固定 DTB 地址。[更换 QEMU 内核](build-and-test.md#更换-qemu-vm0-内核)无需修改板级地址。Unishyper 和静态 GVM 仍使用固定入口。
 
-动态配置由 [`hvc_guest_handler`](../../src/kernel/hvc.rs) 进入 [`VmConfigEntry` 及配置管理](../../src/config/configure.rs)。[`vmm_init_gvm`](../../src/vmm/manager.rs) 提交 VM 对象后，[`vmm_setup_config`](../../src/vmm/init.rs) 依次设置 vCPU、内存、镜像和硬件资源。VM0 内核随 hypervisor 镜像嵌入。动态 GVM 的内核由 MVM 走镜像上传路径加载，`static-config` 另有静态 GVM 配置。
+动态配置由 [`hvc_guest_handler`](../../src/kernel/hvc.rs) 进入 [`VmConfigEntry` 及配置管理](../../src/config/configure.rs)。[`vmm_init_gvm`](../../src/vmm/manager.rs) 提交 VM 对象后，[`vmm_setup_config`](../../src/vmm/init.rs) 依次设置 vCPU、内存、镜像和硬件资源。VM0 的首个镜像随 hypervisor 嵌入。动态 GVM 的内核由 MVM 走镜像上传路径加载，`static-config` 另有静态 GVM 配置。
+
+QEMU 默认嵌入 Linux。指定 [`VM0_IMAGE_PATH=build/qemu/u-boot.bin`](build-and-test.md#qemu-vm0-固件引导) 时，Make 构建带 ARM64 Image 头的 U-Boot 并将其嵌入 EL2。RT-Shyper 沿用同一装载路径，在 EL1 启动 VM0。这份 U-Boot 从 VM0 的 RAM 起点 `0x50000000` 读取 DTB。[构建参数](../../scripts/qemu-uboot/build.sh)和[加载地址](../../scripts/qemu-uboot/rtshyper.env)与 [QEMU VM0 的 IPA 布局](../../src/config/qemu_def.rs)配套。U-Boot 通过直通的 Virtio-MMIO 块设备扫描 `DISK` 上的分区，执行 EFI 程序或按 extlinux 配置加载 Linux。
 
 Guest VA 经 guest Stage-1 翻译为 IPA，IPA 经 Stage-2 翻译为 PA。Hypervisor 使用自己的 Stage-1 页表，将 `Vm::ipa2hva` 计算的 HVA 映射到对应 PA。`ipa2hva` 与 `ipa2pa` 的实现见 [VM 对象](../../src/kernel/vm.rs)。[各核 HVA 映射](../../src/vmm/address.rs) 通过 IPI 和 barrier 协调，guest 数据复制集中在 [access.rs](../../src/kernel/access.rs)。设备直通还涉及中断与 [IOMMU/SMMU](../../src/kernel/iommu.rs) 配置。
 

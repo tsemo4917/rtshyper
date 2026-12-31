@@ -43,6 +43,26 @@ Simply run `make`
 make [LLVM=1] [CARGO_ACTION=build|clippy|fix|...] [PROFILE=release|debug] [FEATURES=...] <platform>
 ```
 
+### QEMU VM0 boot
+
+`VM0_IMAGE_PATH` selects the first image RT-Shyper runs in VM0. `DISK` selects the Virtio disk. Both boot paths share the same BusyBox disk with one ext4 partition (`/dev/vda1`) on GPT.
+
+```sh
+# Boot Linux directly with the BusyBox root disk
+make run
+
+# Boot the same disk via U-Boot and extlinux
+make run VM0_IMAGE_PATH=build/qemu/u-boot.bin DISK=build/qemu/root.img,format=raw,snapshot=on
+
+# Boot an AArch64 EFI disk with the same firmware
+make run VM0_IMAGE_PATH=build/qemu/u-boot.bin DISK=/path/to/arm64.img,format=qcow2,snapshot=on
+
+make test-qemu
+make test-qemu VM0_IMAGE_PATH=build/qemu/u-boot.bin
+```
+
+See the [build guide](docs/agent/build-and-test.md#qemu-vm0-固件引导) for prerequisites, disk layout and verification.
+
 ## Host unit tests
 
 Run `cargo unit` for all host tests or `cargo unit --test time` for one file. Cargo discovers new `tests/*.rs` files automatically. See [tests/time.rs](tests/time.rs) for an example that replaces the kernel clock.

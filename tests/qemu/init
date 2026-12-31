@@ -10,14 +10,14 @@ echo "VM0 BusyBox init on Linux $($bb uname -r)"
 test "$($bb cat /sys/devices/system/cpu/online)" = 0-3
 
 # Match the root mount by device number, even when Linux calls it /dev/root.
-dev=$($bb cat /sys/class/block/vda/dev)
+read -r dev < /sys/class/block/vda1/dev
 $bb grep " $dev / / rw,.* - ext4 " /proc/self/mountinfo
 $bb dd if=/dev/urandom of=/data bs=4096 count=256
 expected=$($bb sha256sum /data)
 $bb sync
 echo 3 > /proc/sys/vm/drop_caches
 test "$expected" = "$($bb sha256sum /data)"
-echo "VM0 /dev/vda SHA256 verified: $expected"
+echo "VM0 /dev/vda1 SHA256 verified: $expected"
 
 # VM0 also has an RT-Shyper NIC. Select QEMU's virtio-mmio-bus.24.
 nic=

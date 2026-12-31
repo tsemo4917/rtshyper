@@ -99,7 +99,7 @@ pub fn mvm_config_init() {
         id: 0,
         name: String::from("supervisor"),
         os_type: VmType::VmTOs,
-        cmdline: String::from("earlycon console=ttyAMA0 root=/dev/vda rw audit=0\0"),
+        cmdline: String::from("earlycon console=ttyAMA0 root=/dev/vda1 rw audit=0\0"),
         image: VmImageConfig::linux_vm0(&vm_region[0]),
         cpu: VmCpuConfig {
             num: 4,

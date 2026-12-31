@@ -2,37 +2,14 @@
 # Build the VM0 test system independently of the bare-metal EL2 toolchain.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-repo=$(cd "$here/../.." && pwd)
-out="$repo/build/qemu"
+source "$here/../../scripts/qemu-common.sh"
+export ARCH=arm64
 bridge="$repo/drivers/linux/shyper_bridge"
 kernel=linux-6.18.71
 busybox=busybox-1.37.0
 fix=0001-hexdump-fix-regression-with-n4-e-u.patch
-jobs=${JOBS:-$(nproc)}
 
-unset CC CFLAGS MAKEFLAGS MFLAGS MAKEOVERRIDES
-export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
-# Also support Ubuntu cross packages unpacked locally with dpkg-deb -x.
-if ! command -v "${CROSS_COMPILE}gcc" >/dev/null && [[ -d $out/toolchain/usr/bin ]]; then
-    export PATH="$out/toolchain/usr/bin:$PATH"
-    export LD_LIBRARY_PATH="$out/toolchain/usr/lib/$(gcc -dumpmachine)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
-if ! command -v "${CROSS_COMPILE}gcc" >/dev/null; then
-    echo "Missing ${CROSS_COMPILE}gcc. Install gcc-aarch64-linux-gnu and libc6-dev-arm64-cross." >&2
-    exit 1
-fi
-
-mkdir -p "$out/downloads"
-work=$(mktemp -d "$out/tmp.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
-
-fetch() {
-    local file=${1##*/}
-    if [[ ! -f $file ]]; then
-        curl -fL --retry 3 "$1" -o "$work/$file"
-        mv "$work/$file" "$file"
-    fi
-}
+command -v sgdisk >/dev/null || { echo "Missing sgdisk. Install gdisk." >&2; exit 1; }
 
 cd "$out/downloads"
 fetch "${KERNEL_MIRROR:-https://cdn.kernel.org/pub/linux/kernel}/v6.x/$kernel.tar.xz"
@@ -78,16 +55,20 @@ mkdir -p "$root"/{sbin,dev,proc,sys,tmp}
 make -s -j"$jobs" CONFIG_PREFIX="$root" install >/dev/null
 
 make_disk() {
+    local disk="$work/$2"
     install -m 755 "$here/$1" "$root/sbin/init"
-    truncate -s 64M "$work/$2"
-    mkfs.ext4 -q -d "$root" "$work/$2"
+    # One 64 MiB ext4 partition, with 1 MiB at either end for GPT and alignment.
+    truncate -s 66M "$disk"
+    sgdisk -n 1:1M:+64M -A 1:set:2 "$disk" >/dev/null
+    mkfs.ext4 -q -E offset=1048576 -d "$root" "$disk" 64M
 }
 
-mkdir -p "$root/lib/modules"
+mkdir -p "$root/lib/modules" "$root/boot/extlinux"
+install -m 644 "$out/$kernel/arch/arm64/boot/Image" "$root/boot/Image"
+install -m 644 "$here/extlinux.conf" "$root/boot/extlinux/"
 install -m 644 "$out/shyper_bridge/shyper_bridge.ko" "$root/lib/modules/"
 install -m 755 "$work/shyper-test" "$root/bin/"
 make_disk shell root.img
 make_disk init test.img
-cp "$out/$kernel/arch/arm64/boot/Image" "$work/Image"
-mv "$work/Image" "$work/root.img" "$work/test.img" "$out/"
+mv "$root/boot/Image" "$work/root.img" "$work/test.img" "$out/"
 echo "Built Image, root.img and test.img in build/qemu/"
