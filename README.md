@@ -23,17 +23,15 @@ The list of supported (and work in progress) platforms is presented below:
 
 First, install the [Rust](https://www.rust-lang.org/tools/install) toolchain. 
 
-For cross-compiling, install the gcc-multilib (on Ubuntu)
-
-Install **clang** and **LLVM** toolchain. 
+Install host libclang for `libshyper` bindings and LLVM for `make LLVM=1`.
 
 Install u-boot-tools to use `mkimage`
 
 ```bash
-sudo apt install gcc-multilib u-boot-tools clang llvm
+sudo apt install libclang-dev u-boot-tools llvm
 ```
 
-If you want to build the C library with other cross compiling toolchain, for example, [aarch64-none-elf toolchain](https://developer.arm.com/downloads/-/gnu-a), you can add it to **PATH** and set the **CROSS_COMPILE** on the command line.
+Make uses GNU binutils with the `aarch64-none-elf-` prefix by default. Set `CROSS_COMPILE` to override it.
 
 ## How to Build
 

@@ -5,7 +5,7 @@
 ## 工具链
 
 - [rust-toolchain](../../rust-toolchain) 选择 `stable` 和 `llvm-tools-preview`。[.cargo/config.toml](../../.cargo/config.toml) 将目标设为 `aarch64-unknown-none-softfloat`。可用 `rustup target list --installed` 检查目标，缺少时用 `rustup target add aarch64-unknown-none-softfloat` 安装。格式检查需要 `rustfmt`。
-- [`fdt` 构建脚本](../../deps/libfdt-binding/build.rs) 通过 `cc` 编译 C 代码，通过 `bindgen` 调用宿主的 `libclang`。默认 `CROSS_COMPILE` 为 `aarch64-none-elf-`，需能在 `PATH` 找到 `aarch64-none-elf-gcc`。使用其他交叉编译器时，应确认它支持目标和仓库中的 freestanding C 编译参数。
+- `libshyper` 的构建脚本通过 `bindgen` 调用宿主的 `libclang`，Ubuntu 可安装 `libclang-dev`。
 - 本文的 QEMU 流程需要 `llvm-objcopy` 和 `qemu-system-aarch64`。Makefile 用 GNU 交叉工具执行反汇编和镜像转换，`LLVM=1` 切换为 Clang/LLVM。打包实体板镜像时 `mkimage` 来自 U-Boot 工具集。
 - Cargo 的 `--locked` 使用现有锁文件。网络不可用且依赖已缓存时可加 `--offline`。缓存缺少 `shyper` 时，检查 `Cargo.lock` 锁定的 `libshyper` Git 依赖。
 
@@ -40,7 +40,7 @@ TEXT_START=0x40080000 cargo build --locked --release --no-default-features --fea
 
 新增测试只需创建 `tests/<名称>.rs`，通过 `#[path = "../src/…"] mod …;` 引入被测源码并编写 `#[test]`，参见 [tests/ema.rs](../../tests/ema.rs)。Cargo 自动将每个文件编译为独立的测试程序。源码中的 `crate::` 指向当前测试程序，因此可以在文件内提供同名模块替换依赖。例如 `tests/time.rs` 用预设读数替换 `crate::kernel::timer::now()`，直接测试原有的 `sleep`。
 
-普通 `cargo test` 默认使用裸机目标。[cargo unit](../../.cargo/config.toml) 选择宿主机，关闭默认板级 feature，跳过依赖 `baremetal` 的主程序、交叉编译的 `fdt` 和使用特权指令的本地 `spin`。三个板级 feature 都自动启用 `baremetal`。
+普通 `cargo test` 默认使用裸机目标。[cargo unit](../../.cargo/config.toml) 选择宿主机，关闭默认板级 feature，跳过依赖 `baremetal` 的主程序和使用特权指令的本地 `spin`。三个板级 feature 都自动启用 `baremetal`。
 
 ## 更换 QEMU VM0 内核
 

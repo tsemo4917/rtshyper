@@ -144,10 +144,8 @@ pub(super) fn vmm_init_image(vm: &Vm) -> bool {
         if vm_id == 0 {
             // Init dtb for MVM.
             let mut dtb = crate::dtb::SYSTEM_FDT.get().unwrap().clone();
-            // init_vm0_dtb already reserved the space used in the boot layout.
-            let size = unsafe { setup_fdt_vm0(config, dtb.as_mut_ptr().cast()) };
-            assert!(size <= dtb.len(), "VM0 DTB exceeds its boot layout");
-            copy_segment_to_vm(vm, config.device_tree_load_ipa(), &dtb[..size]);
+            setup_fdt_vm0(config, &mut dtb).expect("failed to configure VM0 DTB");
+            copy_segment_to_vm(vm, config.device_tree_load_ipa(), &dtb);
         } else {
             // Init dtb for GVM.
             match create_fdt(config) {

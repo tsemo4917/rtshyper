@@ -20,9 +20,9 @@
 | [`src/device`](../../src/device) 与 [`src/driver`](../../src/driver) | `device` 实现面向 guest 的设备模拟和 Virtio MMIO。`driver` 管理 hypervisor 使用的 UART 和板级 GPIO。 |
 | [`drivers/linux/shyper_bridge`](../../drivers/linux/shyper_bridge/) | VM0 的 Linux 树外内核模块及用户态共用的 ioctl 头文件。 |
 | [`tools/shyper-test`](../../tools/shyper-test/) | 独立编译的 Linux 用户态 C 工具，测试通用 HVC 和 UIO。 |
-| [`src/dtb`](../../src/dtb)、[`dts`](../../dts) 与 [`image`](../../image) | DTB 代码处理引导时的 FDT，修改 VM0 的树并为其他 VM 生成树。`dts` 收录设备树源文件，`image` 包含 guest 内核、DTB 和根文件系统相关制品。 |
+| [`src/dtb`](../../src/dtb)、[`dts`](../../dts) 与 [`image`](../../image) | EL2 使用 `dtoolkit` 修改 VM0 的设备树并为其他 VM 生成设备树。`dts` 收录设备树源文件，`image` 包含 guest 内核、DTB 和根文件系统相关制品。 |
 
-[`build.rs`](../../build.rs) 将 `TEXT_START` 传给链接器，按板级设置 `VM0_IMAGE_PATH` 和 `CORE_NUM`，并生成供启动日志使用的构建信息。板级配置和 `fdt` 的 C 绑定都从 Cargo 的 `OUT_DIR` 加载。
+[`build.rs`](../../build.rs) 将 `TEXT_START` 传给链接器，按板级设置 `VM0_IMAGE_PATH` 和 `CORE_NUM`，并生成供启动日志使用的构建信息。板级配置和构建信息从 Cargo 的 `OUT_DIR` 加载。
 
 ### 物理核配置与启动
 
@@ -84,6 +84,6 @@ VM0 需要中断时，通过 [sysfs](build-and-test.md#qemu-linux--busybox-测�
 ## Workspace 依赖
 
 - [`deps/virtq`](../../deps/virtq) 实现 split virtqueue 的直接和间接描述符遍历。[`deps/fp_switch`](../../deps/fp_switch) 包含惰性 FP 所有权决策与异常编码辅助函数。两个 crate 均可独立在宿主运行测试。
-- [`deps/libfdt-binding`](../../deps/libfdt-binding) 构建仓库内的 C `libfdt` 并生成绑定。[`deps/spin`](../../deps/spin) 是 `preempt` feature 使用的 irq-save `spin`，其他构建使用清单中的 crates.io `spin`。
+- [`deps/spin`](../../deps/spin) 是 `preempt` feature 使用的 irq-save `spin`，其他构建使用清单中的 crates.io `spin`。
 - [`deps/ffi_interface`](../../deps/ffi_interface) 提供 C ABI 包装宏，[`deps/raii`](../../deps/raii) 与 [`deps/raii-derive`](../../deps/raii-derive) 提供 RAII 辅助。
 - Git 依赖 `libshyper` 提供 `VMInfo`、VM 数量上限和 mediated block 结构，版本由 [Cargo.lock](../../Cargo.lock) 锁定。VM0 的 C 测试工具用静态断言核对布局，并与模块共用 [ioctl 头文件](../../drivers/linux/shyper_bridge/shyper.h)。

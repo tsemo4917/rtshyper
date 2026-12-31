@@ -1,424 +1,479 @@
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use vm_fdt::{Error, FdtWriter, FdtWriterResult};
+use dtoolkit::error::{BufferError, FdtMutError, FdtParseError};
+use dtoolkit::fdt::{Fdt, FdtOptions};
+use dtoolkit::fdt_mut::{FdtBuffer, FdtMut, FdtNodeMut};
+use dtoolkit::standard::NodeStandard;
+use dtoolkit::{Node, Property, ToPropertyValue};
 
+use crate::arch::PAGE_SIZE;
 use crate::board::{PlatOperation, Platform};
-use crate::config::VmConfigEntry;
-use crate::config::{DtbDevType, VmDtbDevConfig};
+use crate::config::{DtbDevType, VmConfigEntry, VmDtbDevConfig, VmEmulatedDeviceConfig, VmRegion};
 use crate::device::EmuDeviceType;
 use crate::vmm::CPIO_RAMDISK;
 
-pub static SYSTEM_FDT: spin::Once<alloc::vec::Vec<u8>> = spin::Once::new();
+pub static SYSTEM_FDT: spin::Once<Vec<u8>> = spin::Once::new();
 
-pub unsafe fn setup_fdt_vm0(config: &VmConfigEntry, dtb: *mut core::ffi::c_void) -> usize {
-    use fdt::*;
-    let mut mr = Vec::new();
-    for r in config.memory_region() {
-        mr.push(region {
-            ipa_start: r.ipa_start as u64,
-            length: r.length as u64,
-        });
+#[derive(Debug, derive_more::From)]
+pub enum DtbError {
+    Parse(FdtParseError),
+    Edit(FdtMutError),
+    Buffer(BufferError),
+    Missing(&'static str),
+    InvalidIrq(usize),
+    UnsupportedDevice(EmuDeviceType),
+    ExpectedLeaf,
+}
+
+fn set_property(
+    node: &mut FdtNodeMut<impl FdtBuffer>,
+    name: &str,
+    value: impl ToPropertyValue,
+) -> Result<(), FdtMutError> {
+    if let Some(mut prop) = node.property_mut(name) {
+        prop.set_value(value)
+    } else {
+        node.add_property(name, value)?;
+        Ok(())
     }
-    fdt_set_memory(
-        dtb,
-        mr.len() as u64,
-        mr.as_ptr(),
-        format!("memory@{:x}\0", mr[0].ipa_start).as_ptr(),
-    );
-    // FDT+TIMER
-    fdt_add_timer(dtb, 0x8);
-    // FDT+BOOTCMD
-    fdt_set_bootcmd(dtb, config.cmdline.as_ptr());
-    #[cfg(feature = "tx2")]
-    fdt_set_stdout_path(dtb, "/serial@3100000\0".as_ptr());
-    // #[cfg(feature = "pi4")]
-    // fdt_set_stdout_path(dtb, "/serial@fe340000\0".as_ptr());
+}
 
-    for emu_cfg in config.emulated_device_list() {
+fn check_vm0_size(requested: usize, capacity: usize) -> Result<(), BufferError> {
+    if requested > capacity {
+        return Err(BufferError::OutOfSpace { requested, capacity });
+    }
+    Ok(())
+}
+
+pub fn setup_fdt_vm0(config: &VmConfigEntry, dtb: &mut Vec<u8>) -> Result<(), DtbError> {
+    // The template includes boot layout padding. Use the header's totalsize
+    // as the Vec length during edits, keeping the spare allocation available.
+    let reserved = dtb.len();
+    dtb.truncate(dtb.as_slice().data().len());
+    let mut fdt = FdtMut::new(&mut *dtb)?;
+    let mut root = fdt.root_mut();
+    // The original VM0 binding allowed at most four memory regions.
+    let regions = config.memory_region();
+    setup_memory_node(&mut root, &regions[..regions.len().min(4)])?;
+    setup_timer_node(&mut root)?;
+    setup_chosen_node(&mut root, &config.cmdline, None)?;
+
+    // The old writer prepended each VM0 device. FdtMut appends, so reverse
+    // the list to preserve enumeration (notably the two TX2 consoles).
+    for emu_cfg in config.emulated_device_list().iter().rev() {
         match emu_cfg.emu_type {
             EmuDeviceType::EmuDeviceTGicd => {
-                #[cfg(any(feature = "tx2", feature = "qemu"))]
-                fdt_setup_gic(
-                    dtb,
-                    Platform::GICD_BASE as u64,
-                    Platform::GICC_BASE as u64,
-                    emu_cfg.name.as_ptr(),
-                );
-                #[cfg(feature = "pi4")]
-                fdt_setup_gic(
-                    dtb,
-                    (Platform::GICD_BASE | 0xF_0000_0000) as u64,
-                    (Platform::GICC_BASE | 0xF_0000_0000) as u64,
-                    emu_cfg.name.as_ptr(),
-                );
+                let high = if cfg!(feature = "pi4") { 0xf_0000_0000 } else { 0 };
+                update_gic_node(
+                    &mut root,
+                    &emu_cfg.name,
+                    Platform::GICD_BASE | high,
+                    Platform::GICC_BASE | high,
+                )?;
             }
             EmuDeviceType::EmuDeviceTVirtioNet
             | EmuDeviceType::EmuDeviceTVirtioConsole
             | EmuDeviceType::VirtioBalloon => {
-                #[cfg(any(feature = "tx2", feature = "qemu"))]
-                fdt_add_virtio(
-                    dtb,
-                    emu_cfg.name.as_ptr(),
-                    emu_cfg.irq_id as u32 - 0x20,
-                    emu_cfg.base_ipa as u64,
-                );
+                if !cfg!(feature = "pi4") && root.child(&emu_cfg.name).is_none() {
+                    create_virtio_node(&mut root, emu_cfg)?;
+                }
             }
             EmuDeviceType::EmuDeviceTShyper => {
-                #[cfg(any(feature = "tx2", feature = "qemu"))]
-                fdt_add_vm_service(
-                    dtb,
-                    emu_cfg.irq_id as u32 - 0x20,
-                    emu_cfg.base_ipa as u64,
-                    emu_cfg.length as u64,
-                );
+                if !cfg!(feature = "pi4") && root.child("vm_service").is_none() {
+                    create_shyper_node(&mut root, "vm_service", emu_cfg)?;
+                }
             }
-            EmuDeviceType::EmuDeviceTIOMMU => {
-                #[cfg(feature = "tx2")]
-                trace!("EmuDeviceTIOMMU");
-            }
-            _ => {
-                todo!();
-            }
+            EmuDeviceType::EmuDeviceTIOMMU => {}
+            other => return Err(DtbError::UnsupportedDevice(other)),
         }
     }
-    let size = fdt_size(dtb) as usize;
-    trace!("after dtb size {:#x}", size);
-    size
+    // The emulated NIC precedes the passthrough NIC and disk in Linux.
+    #[cfg(any(feature = "qemu", test))]
+    for name in ["virtio_mmio@a003000", "virtio_mmio@a003200"] {
+        move_leaf(&mut root, name, name)?;
+    }
+    fdt.compact();
+    check_vm0_size(dtb.len(), reserved).map_err(FdtMutError::Resize)?;
+    Ok(())
 }
 
 pub fn init_vm0_dtb(dtb: *mut core::ffi::c_void) {
     if dtb.is_null() {
-        error!("dtb is null");
+        log::error!("dtb is null");
         return;
     }
-    #[cfg(feature = "tx2")]
-    unsafe {
-        use fdt::*;
-        info!("fdt orignal size {}", fdt_size(dtb));
-        fdt_pack(dtb);
-        fdt_enlarge(dtb);
-        let r = fdt_del_mem_rsv(dtb, 0);
-        assert_eq!(r, 0);
-        // fdt_add_mem_rsv(fdt, 0x80000000, 0x10000000);
-        fdt_clear_initrd(dtb);
-        let r = fdt_remove_node(dtb, "/cpus/cpu-map/cluster0/core0\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_remove_node(dtb, "/cpus/cpu-map/cluster0/core1\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/cpus/cpu@0\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/cpus/cpu@1\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/sdhci@3460000\0".as_ptr());
-        assert_eq!(r, 0);
-        // fdt_disable_node(dtb, "iommu@12000000\0".as_ptr());
-        // assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/sdhci@3440000\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/serial@c280000\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/serial@3110000\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/serial@3130000\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/combined-uart\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/trusty\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/host1x/nvdisplay@15210000\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/reserved-memory/ramoops_carveout\0".as_ptr());
-        assert_eq!(r, 0);
-        let r = fdt_disable_node(dtb, "/watchdog@30c0000\0".as_ptr());
-        assert_eq!(r, 0);
-        // disable denver pmu
-        let r = fdt_disable_node(dtb, "/denver-pmu\0".as_ptr());
-        assert_eq!(r, 0);
-        // modify arm pmu
-        // Hardcode: here, irq and affi are associated with clurster 1, cpu 0
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "memory-reservation")] {
-                let r = fdt_disable_node(dtb, "/arm-pmu\0".as_ptr());
-                assert_eq!(r, 0);
-            } else {
-                let irq: [u32; 1] = [0x128];
-                let affi: [u32; 1] = [0x4];
-                let r = fdt_setup_pmu(
-                    dtb,
-                    "arm,armv8-pmuv3\0".as_ptr(),
-                    irq.as_ptr(),
-                    irq.len() as u32,
-                    affi.as_ptr(),
-                    affi.len() as u32,
-                );
-                assert_eq!(r, 0);
-            }
-        }
-        let len = fdt_size(dtb);
-        info!("fdt after patched size {}", len);
-        let slice = core::slice::from_raw_parts(dtb as *const u8, len as usize);
-
-        SYSTEM_FDT.call_once(|| slice.to_vec());
-    }
     #[cfg(feature = "pi4")]
-    unsafe {
-        const PI4_DTB_ADDR: usize = 0xf0000000;
-        use crate::arch::PAGE_SIZE;
-        use crate::util::round_up;
-        use fdt::*;
-        let pi_fdt = PI4_DTB_ADDR as *mut core::ffi::c_void;
-        let len = round_up(fdt_size(pi_fdt) as usize, PAGE_SIZE) + PAGE_SIZE;
-        info!("fdt orignal size {}", len);
-        let slice = core::slice::from_raw_parts(pi_fdt as *const u8, len as usize);
-        SYSTEM_FDT.call_once(|| slice.to_vec());
-    }
-    #[cfg(feature = "qemu")]
-    unsafe {
-        use fdt::*;
-        info!("fdt orignal size {}, ptr {dtb:#p}", fdt_size(dtb));
-        fdt_pack(dtb);
-        fdt_enlarge(dtb);
-        fdt_clear_initrd(dtb);
-        assert_eq!(fdt_disable_node(dtb, "/platform@c000000\0".as_ptr()), 0);
+    let dtb = 0xf000_0000usize as *const u8;
 
-        let remove_node_list = [
-            "/fw-cfg@9020000\0",
-            "/memory@40000000\0",
-            "/virtio_mmio@a000000\0",
-            "/virtio_mmio@a000200\0",
-            "/virtio_mmio@a000400\0",
-            "/virtio_mmio@a000600\0",
-            "/virtio_mmio@a000800\0",
-            "/virtio_mmio@a000a00\0",
-            "/virtio_mmio@a000c00\0",
-            "/virtio_mmio@a000e00\0",
-            "/virtio_mmio@a001000\0",
-            "/virtio_mmio@a001200\0",
-            "/virtio_mmio@a001400\0",
-            "/virtio_mmio@a001600\0",
-            "/virtio_mmio@a001800\0",
-            "/virtio_mmio@a001a00\0",
-            "/virtio_mmio@a001c00\0",
-            "/virtio_mmio@a001e00\0",
-            "/virtio_mmio@a002000\0",
-            "/virtio_mmio@a002200\0",
-            "/virtio_mmio@a002400\0",
-            "/virtio_mmio@a002600\0",
-            "/virtio_mmio@a002800\0",
-            "/virtio_mmio@a002a00\0",
-            "/virtio_mmio@a002c00\0",
-            "/virtio_mmio@a002e00\0",
-            // keep a003000 & a003200 for passthrough blk/net
-            // "/virtio_mmio@a003000\0",
-            // "/virtio_mmio@a003200\0",
-            "/virtio_mmio@a003400\0",
-            "/virtio_mmio@a003600\0",
-            "/virtio_mmio@a003800\0",
-            "/virtio_mmio@a003a00\0",
-            "/virtio_mmio@a003c00\0",
-            "/virtio_mmio@a003e00\0",
-            "/gpio-keys\0",
-            "/pl061@9030000\0",
-            "/pcie@10000000\0",
-            "/pl031@9010000\0",
-            // pass through the only one uart on qemu-system-aarch64
-            // "/pl011@9000000\0",
-            "/intc@8000000/v2m@8020000\0",
-            "/flash@0\0",
-        ];
-
-        for remove_node in remove_node_list {
-            assert_eq!(fdt_remove_node(dtb, remove_node.as_ptr()), 0);
-        }
-
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "memory-reservation")] {
-                let r = fdt_disable_node(dtb, "/pmu\0".as_ptr());
-                assert_eq!(r, 0);
-            }
-        }
-
-        let len = fdt_size(dtb) as usize;
-        info!("fdt patched size {}", len);
-        let slice = core::slice::from_raw_parts(dtb as *const u8, len);
-        SYSTEM_FDT.call_once(|| slice.to_vec());
-    }
+    SYSTEM_FDT.call_once(|| {
+        // SAFETY: The boot CPU has an identity mapping of the firmware-provided
+        // DTB (the fixed template on Pi 4) until physical memory initialization.
+        // Only borrow the header-declared bytes while making the owned template.
+        let input = unsafe { Fdt::from_raw_with_options(dtb.cast(), FdtOptions::new().max_size(2 << 20)) }
+            .expect("invalid VM0 DTB");
+        let template = prepare_vm0_dtb(input).expect("failed to prepare VM0 DTB");
+        log::info!(
+            "VM0 DTB: input {} bytes, reserved {} bytes",
+            input.data().len(),
+            template.len()
+        );
+        template
+    });
 }
 
-// create vm1 fdt demo
-pub fn create_fdt(config: &VmConfigEntry) -> Result<Vec<u8>, Error> {
-    let mut fdt = FdtWriter::new()?;
+#[cfg(any(feature = "qemu", test))]
+const REMOVE_NODES: &[&str] = &[
+    "/fw-cfg@9020000",
+    "/memory@40000000",
+    "/virtio_mmio@a000000",
+    "/virtio_mmio@a000200",
+    "/virtio_mmio@a000400",
+    "/virtio_mmio@a000600",
+    "/virtio_mmio@a000800",
+    "/virtio_mmio@a000a00",
+    "/virtio_mmio@a000c00",
+    "/virtio_mmio@a000e00",
+    "/virtio_mmio@a001000",
+    "/virtio_mmio@a001200",
+    "/virtio_mmio@a001400",
+    "/virtio_mmio@a001600",
+    "/virtio_mmio@a001800",
+    "/virtio_mmio@a001a00",
+    "/virtio_mmio@a001c00",
+    "/virtio_mmio@a001e00",
+    "/virtio_mmio@a002000",
+    "/virtio_mmio@a002200",
+    "/virtio_mmio@a002400",
+    "/virtio_mmio@a002600",
+    "/virtio_mmio@a002800",
+    "/virtio_mmio@a002a00",
+    "/virtio_mmio@a002c00",
+    "/virtio_mmio@a002e00",
+    // Keep a003000 and a003200 for the passthrough NIC and disk.
+    "/virtio_mmio@a003400",
+    "/virtio_mmio@a003600",
+    "/virtio_mmio@a003800",
+    "/virtio_mmio@a003a00",
+    "/virtio_mmio@a003c00",
+    "/virtio_mmio@a003e00",
+    "/gpio-keys",
+    "/pl061@9030000",
+    "/pcie@10000000",
+    "/pl031@9010000",
+    "/intc@8000000/v2m@8020000",
+    "/flash@0",
+];
 
-    let root_node = fdt.begin_node("root")?;
-    fdt.property_string("compatible", "linux,dummy-virt")?;
-    fdt.property_u32("#address-cells", 0x2)?;
-    fdt.property_u32("#size-cells", 0x2)?;
-    fdt.property_u32("interrupt-parent", 0x8001)?;
+#[cfg(any(feature = "qemu", test))]
+const DISABLE_NODES: &[&str] = &[
+    "/platform@c000000",
+    #[cfg(feature = "memory-reservation")]
+    "/pmu",
+];
 
-    let psci = fdt.begin_node("psci")?;
-    fdt.property_string("compatible", "arm,psci-1.0")?;
-    fdt.property_string("method", "smc")?;
-    fdt.property_array_u32("interrupts", &[0x1, 0x7, 0x4])?;
-    fdt.end_node(psci)?;
+#[cfg(feature = "tx2")]
+const REMOVE_NODES: &[&str] = &["/cpus/cpu-map/cluster0/core0", "/cpus/cpu-map/cluster0/core1"];
 
-    create_memory_node(&mut fdt, config)?;
-    create_timer_node(&mut fdt, 0x8)?;
-    // todo: fix create_chosen_node size
-    create_chosen_node(&mut fdt, &config.cmdline, config.ramdisk_load_ipa(), CPIO_RAMDISK.len())?;
-    create_cpu_node(&mut fdt, config)?;
-    for dev in config.dtb_device_list().iter() {
-        if dev.dev_type == DtbDevType::Serial {
-            create_serial_node(&mut fdt, dev)?;
+#[cfg(feature = "tx2")]
+const DISABLE_NODES: &[&str] = &[
+    "/cpus/cpu@0",
+    "/cpus/cpu@1",
+    "/sdhci@3460000",
+    "/sdhci@3440000",
+    "/serial@c280000",
+    "/serial@3110000",
+    "/serial@3130000",
+    "/combined-uart",
+    "/trusty",
+    "/host1x/nvdisplay@15210000",
+    "/reserved-memory/ramoops_carveout",
+    "/watchdog@30c0000",
+    "/denver-pmu",
+    #[cfg(feature = "memory-reservation")]
+    "/arm-pmu",
+];
+
+#[cfg(all(feature = "tx2", not(feature = "memory-reservation")))]
+fn setup_pmu(fdt: &mut FdtMut<impl FdtBuffer>) -> Result<(), DtbError> {
+    let mut root = fdt.root_mut();
+    let mut children = root.children_mut();
+    while let Some(mut pmu) = children.next() {
+        if pmu.as_read_only().is_compatible("arm,armv8-pmuv3") {
+            // Cluster 1, CPU 0.
+            set_property(&mut pmu, "interrupts", [0u32, 0x128, 4])?;
+            set_property(&mut pmu, "interrupt-affinity", 4u32)?;
+            return Ok(());
         }
     }
-    create_gic_node(&mut fdt, config.gicc_addr(), config.gicd_addr())?;
+    Err(DtbError::Missing("arm,armv8-pmuv3"))
+}
+
+#[cfg(not(feature = "pi4"))]
+fn disable_node(fdt: &mut FdtMut<impl FdtBuffer>, path: &'static str) -> Result<(), DtbError> {
+    let mut node = fdt.find_node_mut(path).ok_or(DtbError::Missing(path))?;
+    // Preserve the board templates' historical marker for existing status properties.
+    if let Some(mut status) = node.property_mut("status") {
+        status.set_value("NILL")?;
+    } else {
+        node.add_property("status", "disabled")?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "pi4"))]
+fn packed_size(input: Fdt<'_>) -> usize {
+    // Match the original pre-edit fdt_pack layout. A validated v17 header
+    // ends with size_dt_strings and size_dt_struct. totalsize can include
+    // substantial trailing padding (QEMU supplies a 1 MiB buffer).
+    let block_size = |offset: usize| u32::from_be_bytes(input.data()[offset..offset + 4].try_into().unwrap()) as usize;
+    40 + (input.memory_reservations().count() + 1) * 16 + block_size(32) + block_size(36)
+}
+
+pub(crate) fn prepare_vm0_dtb(input: Fdt<'_>) -> Result<Vec<u8>, DtbError> {
+    #[cfg(feature = "pi4")]
+    let size = input.data().len();
+    #[cfg(not(feature = "pi4"))]
+    let size = packed_size(input);
+
+    // SYSTEM_FDT.len() is the space reserved by the ARM64 image layout.
+    // The DTB header tracks only the active bytes inside that allocation.
+    let reserved = size.next_multiple_of(PAGE_SIZE) + PAGE_SIZE;
+    let mut bytes = Vec::with_capacity(reserved.max(input.data().len()));
+    bytes.extend_from_slice(input.data());
+
+    #[cfg(not(feature = "pi4"))]
+    {
+        let mut fdt = FdtMut::new(&mut bytes)?;
+        if let Some(mut chosen) = fdt.find_node_mut("/chosen") {
+            chosen.remove_property("linux,initrd-start");
+            chosen.remove_property("linux,initrd-end");
+        }
+
+        #[cfg(feature = "tx2")]
+        fdt.remove_memory_reservation(0)
+            .ok_or(DtbError::Missing("first memory reservation"))?;
+
+        for &path in REMOVE_NODES {
+            fdt.find_node_mut(path).ok_or(DtbError::Missing(path))?.remove()?;
+        }
+        // Removal writes NOPs. Reclaim them and the firmware's padding before
+        // growing any properties.
+        fdt.compact();
+
+        for &path in DISABLE_NODES {
+            disable_node(&mut fdt, path)?;
+        }
+        #[cfg(all(feature = "tx2", not(feature = "memory-reservation")))]
+        setup_pmu(&mut fdt)?;
+    }
+
+    check_vm0_size(bytes.len(), reserved)?;
+    bytes.resize(reserved, 0);
+    bytes.shrink_to_fit();
+    Ok(bytes)
+}
+
+const GUEST_GIC_PHANDLE: u32 = 0x8001;
+
+pub fn create_fdt(config: &VmConfigEntry) -> Result<Vec<u8>, DtbError> {
+    let mut bytes = Vec::new();
+    let mut fdt = FdtMut::create(&mut bytes)?;
+    let mut root = fdt.root_mut();
+    root.add_property("compatible", "linux,dummy-virt")?;
+    root.add_property("#address-cells", 2u32)?;
+    root.add_property("#size-cells", 2u32)?;
+    root.add_property("interrupt-parent", GUEST_GIC_PHANDLE)?;
+
+    let mut psci = root.add_child("psci")?;
+    psci.add_property("compatible", "arm,psci-1.0")?;
+    psci.add_property("method", "smc")?;
+    psci.add_property("interrupts", [1u32, 7, 4])?;
+
+    setup_memory_node(&mut root, config.memory_region())?;
+    setup_timer_node(&mut root)?;
+    setup_chosen_node(&mut root, &config.cmdline, Some(config.ramdisk_load_ipa()))?;
+    create_cpu_node(&mut root, config.cpu_allocated_bitmap().count_ones())?;
+    for dev in config.dtb_device_list() {
+        if dev.dev_type == DtbDevType::Serial {
+            create_serial_node(&mut root, dev)?;
+        }
+    }
+    create_gic_node(&mut root, config.gicd_addr(), config.gicc_addr())?;
 
     for emu_cfg in config.emulated_device_list() {
         match emu_cfg.emu_type {
             EmuDeviceType::EmuDeviceTVirtioBlk
             | EmuDeviceType::EmuDeviceTVirtioNet
-            | EmuDeviceType::EmuDeviceTVirtioConsole => {
-                debug!("virtio fdt node init {} {:x}", emu_cfg.name, emu_cfg.base_ipa);
-                create_virtio_node(&mut fdt, &emu_cfg.name, emu_cfg.irq_id, emu_cfg.base_ipa)?;
-            }
-            EmuDeviceType::EmuDeviceTShyper => {
-                debug!("shyper fdt node init {:x}", emu_cfg.base_ipa);
-                create_shyper_node(
-                    &mut fdt,
-                    &emu_cfg.name,
-                    emu_cfg.irq_id,
-                    emu_cfg.base_ipa,
-                    emu_cfg.length,
-                )?;
-            }
+            | EmuDeviceType::EmuDeviceTVirtioConsole => create_virtio_node(&mut root, emu_cfg)?,
+            EmuDeviceType::EmuDeviceTShyper => create_shyper_node(&mut root, &emu_cfg.name, emu_cfg)?,
             _ => {}
         }
     }
-
-    fdt.end_node(root_node)?;
-    fdt.finish()
+    Ok(bytes)
 }
 
-// hard code for tx2 vm1
-fn create_memory_node(fdt: &mut FdtWriter, config: &VmConfigEntry) -> FdtWriterResult<()> {
-    if config.memory_region().is_empty() {
-        panic!("create_memory_node memory region num 0");
+fn setup_memory_node(root: &mut FdtNodeMut<impl FdtBuffer>, regions: &[VmRegion]) -> Result<(), DtbError> {
+    let first = regions.first().ok_or(DtbError::Missing("VM memory region"))?;
+    let mut children = root.children_mut();
+    while let Some(child) = children.next() {
+        if child.property("device_type").is_some_and(|p| p.value() == b"memory\0") {
+            child.remove()?;
+            break;
+        }
     }
-    let memory_name = format!("memory@{:x}", config.memory_region()[0].ipa_start);
-    let memory = fdt.begin_node(&memory_name)?;
-    fdt.property_string("device_type", "memory")?;
-    let mut addr = vec![];
-    for region in config.memory_region() {
-        addr.push(region.ipa_start as u64);
-        addr.push(region.length as u64);
-    }
-    fdt.property_array_u64("reg", addr.as_slice())?;
-    fdt.end_node(memory)?;
+    let mut memory = root.add_child(&format!("memory@{:x}", first.ipa_start))?;
+    let reg: Vec<u64> = regions
+        .iter()
+        .flat_map(|r| [r.ipa_start as u64, r.length as u64])
+        .collect();
+    memory.add_property("device_type", "memory")?;
+    memory.add_property("reg", reg)?;
     Ok(())
 }
 
-fn create_timer_node(fdt: &mut FdtWriter, trigger_lvl: u32) -> FdtWriterResult<()> {
-    let timer = fdt.begin_node("timer")?;
-    fdt.property_string("compatible", "arm,armv8-timer")?;
-    fdt.property_array_u32(
-        "interrupts",
-        &[
-            0x1,
-            0xd,
-            trigger_lvl,
-            0x1,
-            0xe,
-            trigger_lvl,
-            0x1,
-            0xb,
-            trigger_lvl,
-            0x1,
-            0xa,
-            trigger_lvl,
-        ],
-    )?;
-    fdt.end_node(timer)?;
-    Ok(())
-}
-
-fn create_cpu_node(fdt: &mut FdtWriter, config: &VmConfigEntry) -> FdtWriterResult<()> {
-    let cpus = fdt.begin_node("cpus")?;
-    fdt.property_u32("#size-cells", 0)?;
-    fdt.property_u32("#address-cells", 0x2)?;
-
-    let cpu_num = config.cpu_allocated_bitmap().count_ones();
-    for cpu_id in 0..cpu_num {
-        let cpu_name = format!("cpu@{:x}", cpu_id);
-        let cpu_node = fdt.begin_node(&cpu_name)?;
-        fdt.property_string("compatible", "arm,cortex-a57")?;
-        fdt.property_string("device_type", "cpu")?;
-        fdt.property_string("enable-method", "psci")?;
-        fdt.property_array_u32("reg", &[0, cpu_id])?;
-        fdt.end_node(cpu_node)?;
+fn setup_timer_node(root: &mut FdtNodeMut<impl FdtBuffer>) -> Result<(), FdtMutError> {
+    // Preserve the platform timer's interrupt masks and other properties.
+    // TX2 also has a distinct timer@3020000.
+    if root
+        .children()
+        .any(|node| node.name() == "timer" || node.is_compatible("arm,armv8-timer"))
+    {
+        return Ok(());
     }
-
-    fdt.end_node(cpus)?;
-
+    let mut timer = root.add_child("timer")?;
+    timer.add_property("compatible", "arm,armv8-timer")?;
+    timer.add_property("interrupts", [1u32, 13, 8, 1, 14, 8, 1, 11, 8, 1, 10, 8])?;
     Ok(())
 }
 
-fn create_serial_node(fdt: &mut FdtWriter, dev: &VmDtbDevConfig) -> FdtWriterResult<()> {
-    if dev.dev_type == DtbDevType::Serial {
-        let serial_name = format!("serial@{:x}", dev.addr_region.ipa_start);
-        let serial = fdt.begin_node(&serial_name)?;
-        fdt.property_string("compatible", "ns16550")?;
-        fdt.property_array_u64("reg", &[dev.addr_region.ipa_start as u64, 0x1000])?;
-        fdt.property_u32("reg-shift", 0x2)?;
-        fdt.property_array_u32("interrupts", &[0x0, (dev.irqs[0] - 32) as u32, 0x4])?;
-        fdt.property_u32("clock-frequency", 408000000)?;
-        // fdt.property_string("status", "disabled")?;
-        fdt.end_node(serial)?;
+fn setup_chosen_node(
+    root: &mut FdtNodeMut<impl FdtBuffer>,
+    cmdline: &str,
+    initrd: Option<usize>,
+) -> Result<(), DtbError> {
+    let mut chosen = root.find_or_add_child("chosen")?;
+    // VM0's board configurations already include the C string terminator.
+    set_property(&mut chosen, "bootargs", cmdline.trim_end_matches('\0'))?;
+    if let Some(ipa) = initrd {
+        chosen.add_property("linux,initrd-start", ipa as u32)?;
+        chosen.add_property("linux,initrd-end", (ipa + CPIO_RAMDISK.len()) as u32)?;
+    } else {
+        #[cfg(feature = "tx2")]
+        set_property(&mut chosen, "stdout-path", "/serial@3100000")?;
     }
     Ok(())
 }
 
-fn create_chosen_node(fdt: &mut FdtWriter, cmdline: &str, ipa: usize, size: usize) -> FdtWriterResult<()> {
-    let chosen = fdt.begin_node("chosen")?;
-    fdt.property_string("bootargs", cmdline)?;
-    fdt.property_u32("linux,initrd-start", ipa as u32)?;
-    fdt.property_u32("linux,initrd-end", (ipa + size) as u32)?;
-    fdt.end_node(chosen)?;
-    Ok(())
-}
-
-fn create_gic_node(fdt: &mut FdtWriter, gicc_addr: usize, gicd_addr: usize) -> FdtWriterResult<()> {
-    let gic_name = format!("interrupt-controller@{:x}", gicd_addr);
-    let gic = fdt.begin_node(&gic_name)?;
-
-    fdt.property_u32("phandle", 0x8001)?;
-    fdt.property_array_u64("reg", &[gicd_addr as u64, 0x1000, gicc_addr as u64, 0x2000])?;
-    fdt.property_string("compatible", "arm,gic-400")?;
-    fdt.property_u32("#interrupt-cells", 0x03)?;
-    fdt.property_null("interrupt-controller")?;
-    fdt.end_node(gic)?;
-
-    Ok(())
-}
-
-fn create_virtio_node(fdt: &mut FdtWriter, name: &str, irq: usize, address: usize) -> FdtWriterResult<()> {
-    let virtio = fdt.begin_node(name)?;
-    fdt.property_null("dma-coherent")?;
-    fdt.property_string("compatible", "virtio,mmio")?;
-    fdt.property_array_u32("interrupts", &[0, irq as u32 - 32, 0x1])?;
-    fdt.property_array_u64("reg", &[address as u64, 0x400])?;
-    fdt.end_node(virtio)?;
-
-    Ok(())
-}
-
-fn create_shyper_node(fdt: &mut FdtWriter, name: &str, irq: usize, address: usize, len: usize) -> FdtWriterResult<()> {
-    let shyper = fdt.begin_node(name)?;
-    fdt.property_string("compatible", "shyper")?;
-    fdt.property_array_u32("interrupts", &[0, irq as u32 - 32, 0x1])?;
-    if address != 0 && len != 0 {
-        fdt.property_array_u64("reg", &[address as u64, len as u64])?;
+fn create_cpu_node(root: &mut FdtNodeMut<impl FdtBuffer>, count: u32) -> Result<(), FdtMutError> {
+    let mut cpus = root.add_child("cpus")?;
+    cpus.add_property("#size-cells", 0u32)?;
+    cpus.add_property("#address-cells", 2u32)?;
+    for id in 0..count {
+        let mut cpu = cpus.add_child(&format!("cpu@{id:x}"))?;
+        cpu.add_property("compatible", "arm,cortex-a57")?;
+        cpu.add_property("device_type", "cpu")?;
+        cpu.add_property("enable-method", "psci")?;
+        cpu.add_property("reg", [0, id])?;
     }
-    fdt.end_node(shyper)?;
+    Ok(())
+}
 
+fn spi(irq: usize, flags: u32) -> Result<[u32; 3], DtbError> {
+    let number = u32::try_from(irq)
+        .ok()
+        .and_then(|id| id.checked_sub(32))
+        .ok_or(DtbError::InvalidIrq(irq))?;
+    Ok([0, number, flags])
+}
+
+fn create_serial_node(root: &mut FdtNodeMut<impl FdtBuffer>, dev: &VmDtbDevConfig) -> Result<(), DtbError> {
+    let address = dev.addr_region.ipa_start;
+    let irq = dev.irqs.first().ok_or(DtbError::Missing("serial IRQ"))?;
+    let mut serial = root.add_child(&format!("serial@{address:x}"))?;
+    serial.add_property("compatible", "ns16550")?;
+    serial.add_property("reg", [address as u64, 0x1000])?;
+    serial.add_property("reg-shift", 2u32)?;
+    serial.add_property("interrupts", spi(*irq, 4)?)?;
+    serial.add_property("clock-frequency", 408000000u32)?;
+    Ok(())
+}
+
+fn set_gic_reg(gic: &mut FdtNodeMut<impl FdtBuffer>, gicd: usize, gicc: usize) -> Result<(), FdtMutError> {
+    set_property(gic, "reg", [gicd as u64, 0x1000, gicc as u64, 0x2000])
+}
+
+// FdtMut has no rename or reorder operation. Reinsert a leaf with all its
+// properties, including any phandle referenced by the rest of the tree.
+fn move_leaf(root: &mut FdtNodeMut<impl FdtBuffer>, old_name: &str, name: &str) -> Result<(), DtbError> {
+    let Some(node) = root.child_mut(old_name) else {
+        return Ok(());
+    };
+    if node.children().next().is_some() {
+        return Err(DtbError::ExpectedLeaf);
+    }
+    let properties: Vec<_> = node
+        .properties()
+        .map(|p| (p.name().to_string(), p.value().to_vec()))
+        .collect();
+    node.remove()?;
+    let mut replacement = root.add_child(name)?;
+    for (key, value) in properties {
+        replacement.add_property(&key, value)?;
+    }
+    Ok(())
+}
+
+fn update_gic_node(
+    root: &mut FdtNodeMut<impl FdtBuffer>,
+    name: &str,
+    gicd: usize,
+    gicc: usize,
+) -> Result<(), DtbError> {
+    let original = ["arm,cortex-a15-gic", "arm,gic-400"]
+        .into_iter()
+        .find_map(|compatible| root.as_read_only().find_compatible(compatible).next())
+        .ok_or(DtbError::Missing("GICv2"))?;
+
+    if original.name() != name {
+        let old_name = original.name().to_string();
+        move_leaf(root, &old_name, name)?;
+    }
+    let mut gic = root.child_mut(name).ok_or(DtbError::Missing("GICv2"))?;
+    gic.remove_property("interrupts");
+    set_gic_reg(&mut gic, gicd, gicc)?;
+    Ok(())
+}
+
+fn create_gic_node(root: &mut FdtNodeMut<impl FdtBuffer>, gicd: usize, gicc: usize) -> Result<(), FdtMutError> {
+    let mut gic = root.add_child(&format!("interrupt-controller@{gicd:x}"))?;
+    gic.add_property("phandle", GUEST_GIC_PHANDLE)?;
+    set_gic_reg(&mut gic, gicd, gicc)?;
+    gic.add_property("compatible", "arm,gic-400")?;
+    gic.add_property("#interrupt-cells", 3u32)?;
+    gic.add_property("interrupt-controller", ())?;
+    Ok(())
+}
+
+fn create_virtio_node(root: &mut FdtNodeMut<impl FdtBuffer>, dev: &VmEmulatedDeviceConfig) -> Result<(), DtbError> {
+    let mut virtio = root.add_child(&dev.name)?;
+    virtio.add_property("dma-coherent", ())?;
+    virtio.add_property("compatible", "virtio,mmio")?;
+    virtio.add_property("interrupts", spi(dev.irq_id, 1)?)?;
+    virtio.add_property("reg", [dev.base_ipa as u64, 0x400])?;
+    Ok(())
+}
+
+fn create_shyper_node(
+    root: &mut FdtNodeMut<impl FdtBuffer>,
+    name: &str,
+    dev: &VmEmulatedDeviceConfig,
+) -> Result<(), DtbError> {
+    let mut shyper = root.add_child(name)?;
+    shyper.add_property("compatible", "shyper")?;
+    shyper.add_property("interrupts", spi(dev.irq_id, 1)?)?;
+    if dev.base_ipa != 0 && dev.length != 0 {
+        shyper.add_property("reg", [dev.base_ipa as u64, dev.length as u64])?;
+    }
     Ok(())
 }

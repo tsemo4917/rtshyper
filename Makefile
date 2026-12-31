@@ -7,13 +7,9 @@ FEATURES =
 export TEXT_START ?= 0x83000000
 
 # CROSS_COMPILE can be set on the command line
-export CROSS_COMPILE ?= aarch64-none-elf-
-export CFLAGS := -ffreestanding -mgeneral-regs-only
+CROSS_COMPILE ?= aarch64-none-elf-
 
-# export CC for C-library cross compiling
 ifneq ($(LLVM),)
-unexport CROSS_COMPILE
-export CC	= clang
 LD			= ld.lld
 AR			= llvm-ar
 NM			= llvm-nm
@@ -23,7 +19,6 @@ OBJDUMP		= llvm-objdump
 OBJCOPY		= llvm-objcopy
 GDB			= lldb
 else
-export CC	= $(CROSS_COMPILE)gcc
 LD			= $(CROSS_COMPILE)ld
 AR			= $(CROSS_COMPILE)ar
 NM			= $(CROSS_COMPILE)nm
