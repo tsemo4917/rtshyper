@@ -17,12 +17,11 @@ pub struct PlatMemoryConfig {
 }
 
 pub struct PlatCpuCoreConfig {
-    pub mpidr: usize,
+    pub hardware_id: usize,
     pub sched: SchedRule,
 }
 
 pub struct PlatCpuConfig {
-    pub num: usize,
     pub core_list: &'static [PlatCpuCoreConfig],
 }
 
@@ -56,8 +55,8 @@ pub trait PlatOperation {
     const GICH_BASE: usize;
     const GICV_BASE: usize;
 
-    fn cpu_on(arch_core_id: usize, entry: usize, ctx: usize) {
-        crate::arch::power_arch_cpu_on(arch_core_id, entry, ctx);
+    fn cpu_on(hardware_id: usize, entry: usize, ctx: usize) -> Result<(), i64> {
+        crate::arch::power_arch_cpu_on(hardware_id, entry, ctx)
     }
 
     fn cpu_shutdown() {
@@ -66,11 +65,17 @@ pub trait PlatOperation {
 
     fn power_on_secondary_cores() {
         use super::PLAT_DESC;
-        extern "C" {
-            fn _secondary_start();
-        }
-        for i in 1..PLAT_DESC.cpu_desc.num {
-            Self::cpu_on(PLAT_DESC.cpu_desc.core_list[i].mpidr, _secondary_start as usize, i);
+        let cores = PLAT_DESC.cpu_desc.core_list;
+        crate::arch::validate_cpu_ids(cores.iter().map(|core| core.hardware_id));
+
+        let entry = crate::arch::secondary_start as *const () as usize;
+        for (id, core) in cores.iter().enumerate().skip(1) {
+            if let Err(status) = Self::cpu_on(core.hardware_id, entry, id) {
+                panic!(
+                    "CPU_ON failed for CPU {id} (hardware ID {:#x}), status {status}",
+                    core.hardware_id
+                );
+            }
         }
     }
 
@@ -99,7 +104,7 @@ pub trait PlatOperation {
     fn pmu_irq_list() -> &'static [usize];
 
     #[inline]
-    fn mpidr2cpuid(mpidr: usize) -> usize {
-        mpidr & 0xff
+    fn boot_cpu_id(_cluster: usize, core: usize) -> usize {
+        core
     }
 }

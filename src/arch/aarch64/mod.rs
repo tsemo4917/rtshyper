@@ -8,6 +8,7 @@ pub use self::page_table::*;
 pub use self::psci::*;
 #[cfg(feature = "smmuv2")]
 pub use self::smmu::*;
+pub(crate) use self::start::{_secondary_start as secondary_start, validate_cpu_ids};
 pub use self::vgic::*;
 pub use pmuv3::arch_pmu_init;
 #[cfg(feature = "memory-reservation")]
@@ -20,6 +21,7 @@ mod regs;
 mod cache;
 mod context_frame;
 mod cpu;
+mod cpu_boot;
 #[allow(dead_code)]
 mod exception;
 mod fpsimd;

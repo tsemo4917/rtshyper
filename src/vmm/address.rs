@@ -17,7 +17,7 @@ use super::VmmPercoreEvent;
 // convert ipa to pa and mapping the hva(from ipa) on current cpu()
 pub fn vmm_setup_ipa2hva(vm: Arc<Vm>) {
     let mut flag = false;
-    for target_cpu_id in 0..PLAT_DESC.cpu_desc.num {
+    for target_cpu_id in 0..PLAT_DESC.cpu_desc.core_list.len() {
         if target_cpu_id != current_cpu().id {
             let msg = IpiVmmPercoreMsg {
                 vm: vm.clone(),
@@ -40,7 +40,7 @@ pub fn vmm_setup_ipa2hva(vm: Arc<Vm>) {
 pub fn vmm_unmap_ipa2hva(vm: Arc<Vm>) {
     vm.reset_mem_regions();
     let mut flag = false;
-    for target_cpu_id in 0..PLAT_DESC.cpu_desc.num {
+    for target_cpu_id in 0..PLAT_DESC.cpu_desc.core_list.len() {
         if target_cpu_id != current_cpu().id {
             let msg = IpiVmmPercoreMsg {
                 vm: vm.clone(),

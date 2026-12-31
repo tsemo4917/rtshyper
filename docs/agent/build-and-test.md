@@ -164,6 +164,30 @@ echo > "$device/driver_override"
 
 两条标记分别确认 EL2 初始化结束和 VM0 进入 Linux。超时退出码 `124` 需要结合日志判断。无磁盘用例会在 Linux 尝试挂载 `/dev/vda1` 时报告根文件系统不可用，覆盖范围到 guest 内核启动为止。使用自备磁盘时，`make run DISK=vm0.img` 保留宿主 TCP 端口 `5555` 到 guest `22` 的转发。默认的 BusyBox 环境不转发端口。
 
+### 物理核配置与失败路径
+
+`cargo unit --test board_cpu` 验证[物理核配置](architecture.md#物理核配置与启动)的容量、硬件 ID 和排列顺序。将 QEMU 核列表配置为 `[0, 2, 1, 3]` 时，EL2 应在启动任何次核前报告 `GIC mapping mismatch for CPU 1`。
+
+运行 `make test-qemu` 后，用同一份四核镜像在 QEMU 6.2 上模拟两核。应在 CPU 2 启动失败时停止。超时只用于回收模拟器。
+
+```sh
+(
+    set -eu
+    log=build/qemu/serial-smp2.log
+    timeout 5s /usr/bin/qemu-system-aarch64 \
+        -object memory-backend-file,id=ram,size=8G,mem-path=/tmp,share=on \
+        -machine virt,virtualization=on,gic-version=2,memory-backend=ram \
+        -cpu cortex-a57 -smp 2 -m 8g -display none -monitor none -serial stdio -nic none \
+        -kernel target/aarch64-unknown-none-softfloat/release/rtshyper_rs.bin \
+        >"$log" 2>&1 || test "$?" -eq 124
+    grep -F 'power on cpu 1' "$log"
+    grep -F 'CPU_ON failed for CPU 2 (hardware ID 0x2), status -2' "$log"
+    if grep -E 'power on cpu 3|Cpu init ok|Hypervisor init ok|Start booting Monitor VM' "$log"; then
+        exit 1
+    fi
+)
+```
+
 ### GDB 启动调试
 
 调试时用相同的 QEMU Cargo 构建命令去掉 `--release`，再从 `target/aarch64-unknown-none-softfloat/debug/rtshyper_rs` 生成裸镜像。启动 QEMU 时使用该镜像并加上 `-gdb tcp:127.0.0.1:1234 -S`，等待支持 AArch64 的 GDB 加载 [gdb/aarch64.gdb](../../gdb/aarch64.gdb)。脚本加载 debug ELF，并在 QEMU 的 `TEXT_START` 设置断点。

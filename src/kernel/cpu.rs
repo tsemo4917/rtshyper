@@ -229,7 +229,7 @@ pub fn cpu_init() {
 
     crate::util::barrier();
     if cpu_id == 0 {
-        info!("Cpu init ok, Bring up {} cores", PLAT_DESC.cpu_desc.num);
+        info!("Cpu init ok, Bring up {} cores", PLAT_DESC.cpu_desc.core_list.len());
     }
 }
 

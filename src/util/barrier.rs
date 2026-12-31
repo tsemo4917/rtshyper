@@ -10,7 +10,7 @@ struct CpuSyncToken {
 }
 
 static CPU_GLB_SYNC: CpuSyncToken = CpuSyncToken {
-    n: PLAT_DESC.cpu_desc.num,
+    n: PLAT_DESC.cpu_desc.core_list.len(),
     count: AtomicUsize::new(0),
 };
 

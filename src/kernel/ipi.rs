@@ -260,7 +260,7 @@ fn ipi_front_is_mapipa(cpu_id: usize) -> bool {
 }
 
 fn ipi_send(target_id: usize, msg: IpiMessage) -> bool {
-    if target_id >= PLAT_DESC.cpu_desc.num {
+    if target_id >= PLAT_DESC.cpu_desc.core_list.len() {
         error!("ipi_send: core {} not exist", target_id);
         return false;
     }

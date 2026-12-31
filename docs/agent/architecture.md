@@ -24,6 +24,14 @@
 
 [`build.rs`](../../build.rs) 将 `TEXT_START` 传给链接器，按板级设置 `VM0_IMAGE_PATH` 和 `CORE_NUM`，并生成供启动日志使用的构建信息。板级配置和 `fdt` 的 C 绑定都从 Cargo 的 `OUT_DIR` 加载。
 
+### 物理核配置与启动
+
+[板级配置](../../src/board/platform_common.rs) 的 `PLAT_DESC.cpu_desc.core_list` 按逻辑核编号列出硬件 ID 和调度策略。列表长度决定 EL2 参与同步的核数、IPI 目标范围和跨核映射范围。`CORE_NUM` 只限定静态容量，VM 的 vCPU 分配由 VM 配置决定。
+
+内核调用 `Platform::power_on_secondary_cores()`。架构层校验完整列表后，平台从逻辑核 1 开始，依次调用 `Self::cpu_on(hardware_id, entry, id)`。板级可以单独覆盖任一操作。`cpu_on` 默认返回 [PSCI 调用结果](../../src/arch/aarch64/psci.rs)。首次失败时，主核报告逻辑核、硬件 ID 和状态码，在进入同步屏障前停止。
+
+[AArch64 核心列表校验](../../src/arch/aarch64/cpu_boot.rs) 依据当前三块板的 GIC 路由约束，要求核心与启动核同属一个集群，集群内编号从 0 连续排列。TX2 的 A57 集群使用 GIC 接口 4～7。
+
 ## 运行路径
 
 ### VM 创建与内存映射

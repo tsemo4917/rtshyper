@@ -8,6 +8,9 @@ use super::platform_common::{
 
 pub struct Platform;
 
+// The A57 cluster uses GIC CPU interfaces 4 through 7.
+const A57_CPU_IF_BASE: usize = 4;
+
 impl PlatOperation for Platform {
     const UART_0_ADDR: usize = 0x3100000;
     const UART_1_ADDR: usize = 0xc280000;
@@ -23,11 +26,11 @@ impl PlatOperation for Platform {
     const GICV_BASE: usize = 0x3886000;
 
     fn cpuid_to_cpuif(cpuid: usize) -> usize {
-        cpuid + PLAT_DESC.cpu_desc.num
+        cpuid + A57_CPU_IF_BASE
     }
 
     fn cpuif_to_cpuid(cpuif: usize) -> usize {
-        cpuif - PLAT_DESC.cpu_desc.num
+        cpuif - A57_CPU_IF_BASE
     }
 
     #[inline]
@@ -53,39 +56,34 @@ impl PlatOperation for Platform {
     }
 
     #[inline]
-    fn mpidr2cpuid(mpidr: usize) -> usize {
-        if mpidr & 0x100 == 0 {
+    fn boot_cpu_id(cluster: usize, core: usize) -> usize {
+        // Leave the Denver cluster parked. Only the A57 cluster runs EL2.
+        if cluster != 1 {
             loop {
                 crate::arch::Arch::wait_for_interrupt();
             }
-        } else {
-            /*
-             * only cluster 1 cpu 0,1,2,3 reach here
-             * x0 holds core_id (indexed from zero)
-             */
-            mpidr & 0xff
         }
+        core
     }
 }
 
 pub static PLAT_DESC: PlatformConfig = PlatformConfig {
     cpu_desc: PlatCpuConfig {
-        num: 4,
         core_list: &[
             PlatCpuCoreConfig {
-                mpidr: 0x80000100,
+                hardware_id: 0x80000100,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 0x80000101,
+                hardware_id: 0x80000101,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 0x80000102,
+                hardware_id: 0x80000102,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 0x80000103,
+                hardware_id: 0x80000103,
                 sched: SchedRule::RoundRobin,
             },
         ],

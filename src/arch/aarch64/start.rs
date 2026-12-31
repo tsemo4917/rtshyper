@@ -87,7 +87,7 @@ unsafe extern "C" fn _start() -> ! {
         "#,
         boot_stack = sym BOOT_STACK,
         CORE_BOOT_STACK_SIZE = const core::mem::size_of::<CoreBootStack>(),
-        mpidr2cpuid = sym Platform::mpidr2cpuid,
+        mpidr2cpuid = sym mpidr2cpuid,
         cache_invalidate = sym cache_invalidate,
         clear_bss = sym clear_bss,
         lvl1_page_table = sym super::mmu::LVL1_PAGE_TABLE,
@@ -103,10 +103,21 @@ unsafe extern "C" fn _start() -> ! {
     );
 }
 
+extern "C" fn mpidr2cpuid(mpidr: usize) -> usize {
+    Platform::boot_cpu_id((mpidr >> 8) & 0xff, mpidr & 0xff)
+}
+
+pub(crate) fn validate_cpu_ids(ids: impl ExactSizeIterator<Item = usize>) {
+    use aarch64_cpu::registers::MPIDR_EL1;
+    use tock_registers::interfaces::Readable;
+
+    super::cpu_boot::validate_cpu_ids(ids, crate::board::static_config::CORE_NUM, MPIDR_EL1.get() as usize);
+}
+
 #[unsafe(naked)]
 #[no_mangle]
 #[link_section = ".text.boot"]
-unsafe extern "C" fn _secondary_start() -> ! {
+pub(crate) unsafe extern "C" fn _secondary_start() -> ! {
     core::arch::naked_asm!(
         r#"
         mov x19, x0 // save core id to x19

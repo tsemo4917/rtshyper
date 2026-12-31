@@ -43,22 +43,21 @@ impl PlatOperation for Platform {
 
 pub static PLAT_DESC: PlatformConfig = PlatformConfig {
     cpu_desc: PlatCpuConfig {
-        num: 4,
         core_list: &[
             PlatCpuCoreConfig {
-                mpidr: 0x80000000,
+                hardware_id: 0x80000000,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 0x80000001,
+                hardware_id: 0x80000001,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 0x80000002,
+                hardware_id: 0x80000002,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 0x80000003,
+                hardware_id: 0x80000003,
                 sched: SchedRule::RoundRobin,
             },
         ],

@@ -24,13 +24,10 @@ pub fn power_arch_vm_shutdown_secondary_cores(vm: &Vm) {
     }
 }
 
-pub fn power_arch_cpu_on(mpidr: usize, entry: usize, ctx: usize) -> usize {
+pub fn power_arch_cpu_on(mpidr: usize, entry: usize, ctx: usize) -> Result<(), i64> {
     info!("power on cpu {mpidr:x}");
     let ret = smc_call(PSCI_CPU_ON_64, mpidr, entry, ctx).0;
-    if ret != smccc::error::SUCCESS as usize {
-        error!("power on cpu {mpidr:x} failed");
-    }
-    ret
+    smccc::error::success_or_error_64(ret as u64)
 }
 
 #[allow(dead_code)]

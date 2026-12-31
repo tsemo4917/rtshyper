@@ -39,28 +39,27 @@ impl PlatOperation for Platform {
 
     #[inline]
     fn pmu_irq_list() -> &'static [usize] {
-        &[16 + 0x07; 4]
+        &[16 + 0x07; PLAT_DESC.cpu_desc.core_list.len()]
     }
 }
 
 pub static PLAT_DESC: PlatformConfig = PlatformConfig {
     cpu_desc: PlatCpuConfig {
-        num: 4,
         core_list: &[
             PlatCpuCoreConfig {
-                mpidr: 0,
+                hardware_id: 0,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 1,
+                hardware_id: 1,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 2,
+                hardware_id: 2,
                 sched: SchedRule::RoundRobin,
             },
             PlatCpuCoreConfig {
-                mpidr: 3,
+                hardware_id: 3,
                 sched: SchedRule::RoundRobin,
             },
         ],
