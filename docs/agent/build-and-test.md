@@ -106,7 +106,7 @@ make -C tools/shyper-test
 | `make test-qemu` | 使用 `test.img` 执行[自动测试](../../tests/qemu/init)，检查串口结果并关机 |
 | `make qemu-test-linux` | 仅构建 `build/qemu/` 下的 Linux `Image` 和两张 GPT 磁盘 |
 
-两张磁盘都使用 GPT，唯一的 64 MiB ext4 分区同时存放根文件系统、`/boot/Image` 和 [`/boot/extlinux/extlinux.conf`](../../tests/qemu/extlinux.conf)。两张盘只更换 `/sbin/init`。直接引导使用 EL2 内嵌的内核，U-Boot 读取盘内的同一份内核。两者沿用 [QEMU VM0](../../src/config/qemu_def.rs) 传入的设备树和启动参数，根设备均为 `/dev/vda1`。
+两张磁盘都使用 GPT，唯一的 64 MiB ext4 分区同时存放根文件系统和内核。[构建脚本](../../tests/qemu/build.sh)将内核安装到 `/boot/Image`，并用同一路径生成 `/boot/extlinux/extlinux.conf`。两张盘只更换 `/sbin/init`。直接引导使用 EL2 内嵌的内核，U-Boot 读取盘内的同一份内核。两者沿用 [QEMU VM0](../../src/config/qemu_def.rs) 传入的设备树和启动参数，根设备均为 `/dev/vda1`。
 
 除 EL2 工具链外，Ubuntu 需要 `gcc-aarch64-linux-gnu libc6-dev-arm64-cross build-essential bc bison flex libssl-dev libelf-dev e2fsprogs gdisk curl xz-utils bzip2 patch`。构建脚本[校验源码和补丁](../../tests/qemu/SHA256SUMS)，缓存在 `build/qemu/downloads/`。Linux 6.18.71 使用 ARM64 自带的 `virtconfig`，BusyBox 1.37.0 以 `defconfig` 为基础，启用静态链接并关闭引用 x86 指令的 `SHA1_HWACCEL`。可用 `JOBS=8` 限制并行度，或设置 `KERNEL_MIRROR` 指定包含 `v6.x/` 的内核镜像站目录。
 

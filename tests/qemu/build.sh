@@ -56,19 +56,26 @@ make -s -j"$jobs" CONFIG_PREFIX="$root" install >/dev/null
 
 make_disk() {
     local disk="$work/$2"
+    local partition_mib=64 alignment_mib=1
     install -m 755 "$here/$1" "$root/sbin/init"
-    # One 64 MiB ext4 partition, with 1 MiB at either end for GPT and alignment.
-    truncate -s 66M "$disk"
-    sgdisk -n 1:1M:+64M -A 1:set:2 "$disk" >/dev/null
-    mkfs.ext4 -q -E offset=1048576 -d "$root" "$disk" 64M
+    # Leave space for GPT at both ends of the disk.
+    truncate -s "$((partition_mib + 2 * alignment_mib))M" "$disk"
+    sgdisk -n "1:${alignment_mib}M:+${partition_mib}M" -A 1:set:2 "$disk" >/dev/null
+    mkfs.ext4 -q -E "offset=$((alignment_mib * 1024 * 1024))" -d "$root" "$disk" "${partition_mib}M"
 }
 
+kernel_path=/boot/Image
 mkdir -p "$root/lib/modules" "$root/boot/extlinux"
-install -m 644 "$out/$kernel/arch/arm64/boot/Image" "$root/boot/Image"
-install -m 644 "$here/extlinux.conf" "$root/boot/extlinux/"
+install -Dm 644 "$out/$kernel/arch/arm64/boot/Image" "$root$kernel_path"
+cat > "$root/boot/extlinux/extlinux.conf" <<EOF
+default vm0
+label vm0
+    linux $kernel_path
+EOF
 install -m 644 "$out/shyper_bridge/shyper_bridge.ko" "$root/lib/modules/"
 install -m 755 "$work/shyper-test" "$root/bin/"
 make_disk shell root.img
 make_disk init test.img
-mv "$root/boot/Image" "$work/root.img" "$work/test.img" "$out/"
+mv "$root$kernel_path" "$out/Image"
+mv "$work/root.img" "$work/test.img" "$out/"
 echo "Built Image, root.img and test.img in build/qemu/"

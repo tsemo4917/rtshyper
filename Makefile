@@ -76,7 +76,9 @@ upload: build
 
 VM0_KERNEL := build/qemu/Image
 VM0_UBOOT := build/qemu/u-boot.bin
-VM0_DISKS := build/qemu/root.img build/qemu/test.img
+VM0_ROOT_DISK := build/qemu/root.img
+VM0_TEST_DISK := build/qemu/test.img
+VM0_DISKS := $(VM0_ROOT_DISK) $(VM0_TEST_DISK)
 
 # Match relative and absolute paths to generated files. Leave external inputs
 # and the original QEMU drive options untouched.
@@ -87,7 +89,7 @@ QEMU_NETDEV = user,id=n0,hostfwd=tcp::5555-:22
 ifneq ($(filter run debug,$(MAKECMDGOALS)),)
 ifeq ($(strip $(VM0_IMAGE_PATH)$(DISK)),)
 export VM0_IMAGE_PATH := $(VM0_KERNEL)
-DISK := build/qemu/root.img,format=raw,snapshot=on
+DISK := $(VM0_ROOT_DISK),format=raw,snapshot=on
 endif
 DISK_PATH := $(firstword $(subst $(comma), ,$(DISK)))
 VM0_DISK_TARGET := $(filter $(VM0_DISKS),$(call qemu_path,$(DISK_PATH)))
@@ -120,8 +122,8 @@ endif
 
 # Finish shared images in the parent make before the recursive run starts.
 test-qemu: qemu-test-linux
-	$(MAKE) run VM0_IMAGE_PATH="$(or $(VM0_IMAGE_PATH),$(VM0_KERNEL))" DISK=build/qemu/test.img,format=raw,snapshot=on \
-	    QEMU_NETDEV=user,id=n0,restrict=on QEMU="timeout 45s $(QEMU)" \
+	$(MAKE) run VM0_IMAGE_PATH="$(or $(VM0_IMAGE_PATH),$(VM0_KERNEL))" \
+	    DISK=$(VM0_TEST_DISK),format=raw,snapshot=on QEMU="timeout 45s $(QEMU)" \
 	    QEMU_SERIAL_OPTIONS="-chardev stdio,id=uart,logfile=build/qemu/serial.log -serial chardev:uart"
 	@! grep -Ei 'VM0 test FAILED|Kernel panic|panicked at|Oops:' build/qemu/serial.log
 	@# Both the normal and HugeTLB-exhausted queries must list QEMU's VM0.
